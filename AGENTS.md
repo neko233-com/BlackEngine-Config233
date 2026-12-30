@@ -1,0 +1,6 @@
+# Agent engineering rules
+
+- Public MIT original source only. No private tuanjie project values, configs, credentials, workbook assets, absolute paths or copied private code. Commit only generated synthetic fixtures. Never include SERVER-only data in CLIENT output, logs, runtime dependencies or package. No publishing client/server mixed authoring data.
+- Wang canonical PascalCase module aliases, file/type names and `@Test`; exact source release pin, CWANG=0. No source package/global type names, no compatibility workaround or compiler mutation. The upstream reference format is a contract, not permission to copy code.
+- Use checked 64-bit arithmetic, explicit caps, reject duplicate/malformed before commit. Preserve exact IDs, independent typed schema and deterministic order. No random hash enumeration used as ID. Immutable snapshot once built, no public mutable collection, no per-table partial commit or thread-unsafe shared handles.
+- No production claims before actual source/VM/WBC/AOT and independent format oracle. Use authorized free standard public runners only, no local routine heavy build, no huge real data, no paid/larger/private minutes. Keep actual raw receipts small and honest. Phase commit/push normal main only, no force or unreviewed tags/releases.

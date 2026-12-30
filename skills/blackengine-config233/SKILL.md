@@ -1,0 +1,5 @@
+---
+name: blackengine-config233
+description: Author independent typed BlackEngine Config233 game-data tooling, respecting client/server projection and coordinated snapshot safety.
+---
+Read AGENTS.md and docs/PLAN.md before edits. For worksheets use five metadata rows (CLIENT row3, TYPE row4, SERVER row5), explicit shared id, exact cell type. Select only the requested audience. Validate names and duplicate IDs before output, avoid logging cell contents, never ship authoring/private data. Compile a candidate complete batch, validate cross-references before the safe-point swap, and retain old snapshot on failure. No compatibility or performance claims without exact actual evidence; document unsupported types. Keep tests tiny, use current pinned official Wang (CWANG=0) on authorized free hosted runners, no huge allocation or local routine build. Do not write production configs.

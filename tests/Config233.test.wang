@@ -1,0 +1,29 @@
+import "../src/Config233.wang" as Config233;
+fn Fixture()->Config233.Sheet{
+    const data:List<string>=List.New();
+    const values=["comment","id","name","private","visual","human","ID","Name","Private","Visual","CLIENT","id","name","","asset","TYPE","long","string","string","string","SERVER","id","name","secret","","","9223372036854775807","Tea","SERVER_ONLY_MARKER","Icon","","-9223372036854775808","Empty","Private","None"];
+    for i in 0..values.Len(){data.Push(values.Get(i));}
+    return new Config233.Sheet{Width:5,Height:7,Cells:data};
+}
+@Test
+fn ClientServerProjectionAndExactId(){
+    const client=Config233.CompileSheet(Fixture(),"ItemConfig","CLIENT",1,35,4096);
+    const server=Config233.CompileSheet(Fixture(),"ItemConfig","SERVER",1,35,4096);
+    Assert(Config233.Ok(client));Assert(Config233.Ok(server));AssertEq(Config233.Count(client),2);
+    AssertEq(Config233.Read(client,"9223372036854775807","id").Integer,9223372036854775807);
+    AssertEq(Config233.Read(client,"-9223372036854775808","id").Integer,-9223372036854775808);
+    Assert(!Config233.Read(client,"9223372036854775807","secret").Ok);
+    Assert(!Config233.Read(server,"9223372036854775807","asset").Ok);
+    Assert(!Config233.ExportJson(client).Contains("SERVER_ONLY_MARKER"));
+    Assert(Config233.ExportJson(server).Contains("SERVER_ONLY_MARKER"));
+    Assert(Config233.ExportJson(client).Contains("9223372036854775807"));
+}
+@Test
+fn RejectInvalidBoundsAndDuplicates(){
+    Assert(!Config233.Ok(Config233.CompileSheet(Fixture(),"ItemConfig","CLIENT",1,34,4096)));
+    Assert(!Config233.Ok(Config233.CompileSheet(Fixture(),"ItemConfig","CLIENT",1,35,1)));
+    const dup=Fixture();dup.Cells.Set(31,"9223372036854775807");
+    AssertEq(Config233.Error(Config233.CompileSheet(dup,"ItemConfig","CLIENT",1,35,4096)),"duplicate_id");
+    const bad=Fixture();bad.Cells.Set(26,"9223372036854775808");
+    AssertEq(Config233.Error(Config233.CompileSheet(bad,"ItemConfig","CLIENT",1,35,4096)),"invalid_cell");
+}

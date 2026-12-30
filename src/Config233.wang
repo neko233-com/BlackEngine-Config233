@@ -1,0 +1,186 @@
+// Original Config233 sheet compiler. Pure Wang, no file or network access.
+// The caller provides a rectangular decoded first worksheet, row-major.
+
+pub class Sheet {
+    Width:int32;
+    Height:int32;
+    Cells:List<string>;
+}
+pub class Scalar {
+    Ok:bool;
+    Kind:string;
+    Text:string;
+    Integer:int64;
+    Boolean:bool;
+}
+pub class CompiledTable {
+    ok:bool;error:string;side:string;name:string;revision:int64;
+    names:List<string>;kinds:List<string>;data:List<string>;
+    ids:Map<string,int32>;fieldIndex:Map<string,int32>;
+    rows:int32;
+}
+fn EmptyTable(reason:string)->CompiledTable{
+    return new CompiledTable{ok:false,error:reason,side:"",name:"",revision:-1,names:List.New(),kinds:List.New(),data:List.New(),ids:Map.New(),fieldIndex:Map.New(),rows:0};
+}
+fn Symbol(value:string)->bool{
+    if(value.Len()<1||value.Len()>128){return false;}
+    for i in 0..value.Len(){
+        const ch=value.Substr(i,1);
+        if("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_".IndexOf(ch)<0 && (i==0||"0123456789".IndexOf(ch)<0)){return false;}
+    }
+    return true;
+}
+fn Kind(value:string)->string{
+    const t=value.Trim().ToLower();
+    if(t=="int"||t=="int32"){return "int32";}
+    if(t=="long"||t=="int64"){return "int64";}
+    if(t=="bool"||t=="boolean"){return "bool";}
+    if(t=="string"||t=="json"){return t;}
+    return ""; // Float/scientific/array extension is not silently coerced.
+}
+fn Invalid()->Scalar{return new Scalar{Ok:false,Kind:"",Text:"",Integer:0,Boolean:false};}
+fn ReadInteger(text:string,kind:string)->Scalar{
+    if(text.Len()<1||text.Len()>20){return Invalid();}
+    var start:int32=0;const negative=text.StartsWith("-");if(negative){start=1;}
+    if(start==text.Len()||(text.Substr(start,1)=="0"&&start+1<text.Len())){return Invalid();}
+    var limit:int64= -9223372036854775807;if(negative){limit= -9223372036854775808;}
+    if(kind=="int32"){limit= -2147483647;if(negative){limit= -2147483648;}}
+    var n:int64=0;
+    for i in start..text.Len(){
+        const d="0123456789".IndexOf(text.Substr(i,1));if(d<0){return Invalid();}
+        // Negative accumulation represents MIN without an overflowing abs().
+        if(n<limit/10){return Invalid();}n*=10;
+        if(n<limit+(d as int64)){return Invalid();}n-=d as int64;
+    }
+    if(!negative){n= -n;}
+    return new Scalar{Ok:true,Kind:kind,Text:ToString(n),Integer:n,Boolean:false};
+}
+fn ParseScalar(text:string,kind:string)->Scalar{
+    if(kind=="int32"||kind=="int64"){return ReadInteger(text,kind);}
+    if(kind=="bool"){
+        const k=text.ToLower();
+        if(k=="true"||k=="1"||k=="yes"){return new Scalar{Ok:true,Kind:kind,Text:"true",Integer:0,Boolean:true};}
+        if(k=="false"||k=="0"||k=="no"){return new Scalar{Ok:true,Kind:kind,Text:"false",Integer:0,Boolean:false};}
+        return Invalid();
+    }
+    if(kind=="string"||kind=="json"){return new Scalar{Ok:true,Kind:kind,Text:text,Integer:0,Boolean:false};}
+    return Invalid();
+}
+fn Cell(sheet:Sheet,row:int32,col:int32)->string{return sheet.Cells.Get(row*sheet.Width+col);}
+
+// CLIENT and SERVER are separate invocations. Only the selected projection's
+// values are retained. Both schemas are structurally validated, but no hidden
+// cell contents are included in diagnostics or emitted artifacts.
+pub fn CompileSheet(sheet:Sheet,tableName:string,side:string,revision:int64,maxCells:int64,maxUtf8Bytes:int64)->CompiledTable{
+    if(!Symbol(tableName)||(side!="CLIENT"&&side!="SERVER")||revision<0){return EmptyTable("invalid_identity");}
+    if(sheet.Width<2||sheet.Height<5||maxCells<1||maxUtf8Bytes<1){return EmptyTable("invalid_sheet");}
+    const cells:int64=(sheet.Width as int64)*(sheet.Height as int64);
+    if(cells>maxCells||cells>2147483647||cells!=sheet.Cells.Len() as int64){return EmptyTable("cell_limit_or_shape");}
+    var used:int64=0;
+    for i in 0..sheet.Cells.Len(){
+        const len=sheet.Cells.Get(i).Len() as int64;
+        if(len>maxUtf8Bytes-used){return EmptyTable("input_limit");}used+=len;
+    }
+    if(Cell(sheet,2,0).Trim().ToUpper()!="CLIENT"||Cell(sheet,3,0).Trim().ToUpper()!="TYPE"||Cell(sheet,4,0).Trim().ToUpper()!="SERVER"){return EmptyTable("invalid_header_markers");}
+    const clientNames:Map<string,bool>=Map.New();const serverNames:Map<string,bool>=Map.New();
+    const indexes:List<int32>=List.New();const out=EmptyTable("");
+    var idColumn:int32= -1;var idSelected:int32= -1;
+    for col in 1..sheet.Width{
+        const c=Cell(sheet,2,col).Trim();const s=Cell(sheet,4,col).Trim();const kind=Kind(Cell(sheet,3,col));
+        if(c==""&&s==""){return EmptyTable("unnamed_column");}
+        if(kind==""){return EmptyTable("unsupported_type");}
+        if(c!=""){
+            if(!Symbol(c)||clientNames.Has(c)){return EmptyTable("invalid_client_column");}clientNames.Set(c,true);
+        }
+        if(s!=""){
+            if(!Symbol(s)||serverNames.Has(s)){return EmptyTable("invalid_server_column");}serverNames.Set(s,true);
+        }
+        // One shared ID cell, explicit exact id on both sides; no order/map guess.
+        if(c=="id"||s=="id"){
+            if(c!="id"||s!="id"||idColumn>=0||!(kind=="string"||kind=="int32"||kind=="int64")){return EmptyTable("invalid_id_column");}
+            idColumn=col;idSelected=out.names.Len();
+        }
+        var name=c;if(side=="SERVER"){name=s;}
+        if(name!=""){out.fieldIndex.Set(name,out.names.Len());out.names.Push(name);out.kinds.Push(kind);indexes.Push(col);}
+    }
+    if(idColumn<0||idSelected<0){return EmptyTable("missing_id_column");}
+    for row in 5..sheet.Height{
+        var id="";
+        for j in 0..indexes.Len(){
+            const value=ParseScalar(Cell(sheet,row,indexes.Get(j)),out.kinds.Get(j));
+            if(!value.Ok){return EmptyTable("invalid_cell");}
+            if(j==idSelected){id=value.Text;if(id==""||id.Trim()!=id){return EmptyTable("invalid_id");}}
+            out.data.Push(value.Text);
+        }
+        if(out.ids.Has(id)){return EmptyTable("duplicate_id");}
+        out.ids.Set(id,out.rows);out.rows+=1;
+    }
+    out.ok=true;out.side=side;out.name=tableName;out.revision=revision;return out;
+}
+pub fn Ok(table:CompiledTable)->bool{return table.ok;}
+pub fn Error(table:CompiledTable)->string{return table.error;}
+pub fn Count(table:CompiledTable)->int32{return table.rows;}
+pub fn HasId(table:CompiledTable,id:string)->bool{return table.ok&&table.ids.Has(id);}
+pub fn Read(table:CompiledTable,id:string,field:string)->Scalar{
+    if(!table.ok||!table.ids.Has(id)||!table.fieldIndex.Has(field)){return Invalid();}
+    const f=table.fieldIndex.Get(field);const row=table.ids.Get(id);
+    return ParseScalar(table.data.Get(row*table.names.Len()+f),table.kinds.Get(f));
+}
+// Deterministic arrays preserve row order; field order is schema order.
+// A single JSON materialization, not a per-row whole-output concatenation.
+pub fn ExportJson(table:CompiledTable)->string{
+    if(!table.ok){return "";}
+    const result=Json.Array();
+    for row in 0..table.rows{
+        const object=Json.Object();
+        for i in 0..table.names.Len(){
+            const item=ParseScalar(table.data.Get(row*table.names.Len()+i),table.kinds.Get(i));
+            if(item.Kind=="int32"||item.Kind=="int64"){Json.Put(object,table.names.Get(i),Json.FromI64(item.Integer));}
+            else if(item.Kind=="bool"){Json.Put(object,table.names.Get(i),Json.FromBool(item.Boolean));}
+            else{Json.Put(object,table.names.Get(i),Json.FromString(item.Text));}
+        }
+        Json.Push(result,object);
+    }
+    return Json.Stringify(result);
+}
+
+// Owner-local safe-point snapshot: no thread-shared raw handles or public
+// mutable collections. Candidate has a complete table set, not per-table swaps.
+pub class Snapshot {
+    valid:bool;reason:string;generation:int64;side:string;
+    tables:List<CompiledTable>;tableIndex:Map<string,int32>;
+}
+pub class Database {
+    active:Snapshot;
+    fn Activate(candidate:Snapshot,expected:int64)->bool{
+        if(!candidate.valid||expected!=self.active.generation||candidate.generation<=expected||candidate.side!=self.active.side){return false;}
+        self.active=candidate;return true;
+    }
+}
+fn EmptySnapshot(reason:string,side:string,generation:int64)->Snapshot{
+    return new Snapshot{valid:reason=="",reason:reason,generation:generation,side:side,tables:List.New(),tableIndex:Map.New()};
+}
+// Caller-supplied complete batch: input table handles are never mutated here.
+// Each table is compiler-created/projection-only; no mutable collection escapes.
+pub fn Prepare(tables:List<CompiledTable>,side:string,generation:int64,maxTables:int32)->Snapshot{
+    if((side!="CLIENT"&&side!="SERVER")||generation<1||maxTables<1||tables.Len()>maxTables){return EmptySnapshot("invalid_batch",side,generation);}
+    const stage=EmptySnapshot("",side,generation);
+    for i in 0..tables.Len(){
+        const table=tables.Get(i);
+        if(!table.ok||table.side!=side||stage.tableIndex.Has(table.name)){return EmptySnapshot("invalid_table_batch",side,generation);}
+        // Table owns private storage and exposes no mutator; snapshot copies
+        // the outside list only, not each immutable row or index.
+        stage.tableIndex.Set(table.name,i);stage.tables.Push(table);
+    }
+    return stage;
+}
+pub fn NewDatabase(side:string)->Database{return new Database{active:EmptySnapshot("",side,0)};}
+pub fn Commit(db:Database,candidate:Snapshot,expected:int64)->bool{return db.Activate(candidate,expected);}
+pub fn Generation(db:Database)->int64{return db.active.generation;}
+pub fn ReadActive(db:Database,table:string,id:string,field:string)->Scalar{
+    if(!db.active.tableIndex.Has(table)){return Invalid();}
+    return Read(db.active.tables.Get(db.active.tableIndex.Get(table)),id,field);
+}
+// Typed KV values use the same direct field and ID lookup. Missing is distinct
+// from zero/false/empty; no silent cross-kind coercion or default.
+pub fn ReadKv(db:Database,table:string,id:string)->Scalar{return ReadActive(db,table,id,"value");}
