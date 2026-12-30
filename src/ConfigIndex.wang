@@ -1,0 +1,74 @@
+// Bounded immutable-after-build index independent of ordinary Map's
+// backend-dependent implementation. Deterministic open addressing, no delete.
+// Caller-selectable slots/probes/key-byte budget; never approximate exact key.
+pub class PreparedKey {
+    private Valid:bool;
+    private Text:string;
+    private Hash:int64;
+    private Bytes:int32;
+}
+pub fn PrepareKey(key:string,maxKeyBytes:int32)->PreparedKey{
+    if(maxKeyBytes<1||key.Len()<1||key.Len()>maxKeyBytes){return new PreparedKey{Valid:false,Text:"",Hash:0,Bytes:0};}
+    const raw=key.AsBytes();if(raw.Len()<1||raw.Len()>maxKeyBytes){return new PreparedKey{Valid:false,Text:"",Hash:0,Bytes:0};}
+    var hash:int64=17;
+    // At all times hash < prime; largest multiply+add < 2^39.
+    for i in 0..raw.Len(){hash=(hash*131+(raw[i] as int64))%2147483647;}
+    return new PreparedKey{Valid:true,Text:key,Hash:hash,Bytes:raw.Len()};
+}
+pub class Index {
+    private Valid:bool;
+    private Frozen:bool;
+    private Expected:int32;
+    private Capacity:int32;
+    private MaxProbes:int32;
+    private MaxKeyBytes:int32;
+    private Slots:List<int32>;
+    private Keys:List<string>;
+    private Hashes:List<int64>;
+    private MaxProbeUsed:int32;
+    // Return ordinal≥0; -1 duplicate; -2 bounded collision refusal;
+    // -3 bad input/state/limit. No mutation on any refusal.
+    pub fn Add(key:string)->int32{
+        if(!self.Valid||self.Frozen||self.Keys.Len()>=self.Expected){return -3;}
+        const prepared=PrepareKey(key,self.MaxKeyBytes);if(!prepared.Valid){return -3;}
+        var pos=(prepared.Hash%(self.Capacity as int64)) as int32;
+        for probe in 0..self.MaxProbes{
+            const slot=self.Slots.Get(pos);
+            if(slot<0){
+                const ordinal=self.Keys.Len();self.Keys.Push(prepared.Text);self.Hashes.Push(prepared.Hash);self.Slots.Set(pos,ordinal);if(probe+1>self.MaxProbeUsed){self.MaxProbeUsed=probe+1;}return ordinal;
+            }
+            if(self.Hashes.Get(slot)==prepared.Hash&&self.Keys.Get(slot)==prepared.Text){return -1;}
+            pos+=1;if(pos==self.Capacity){pos=0;}
+        }
+        return -2;
+    }
+    pub fn Seal()->bool{
+        if(!self.Valid||self.Frozen||self.Keys.Len()!=self.Expected){return false;}
+        self.Frozen=true;return true;
+    }
+    pub fn Lookup(key:PreparedKey)->int32{
+        if(!self.Valid||!self.Frozen||!key.Valid||key.Bytes>self.MaxKeyBytes){return -1;}
+        var pos=(key.Hash%(self.Capacity as int64)) as int32;
+        for probe in 0..self.MaxProbes{
+            const slot=self.Slots.Get(pos);if(slot<0){return -1;}
+            if(self.Hashes.Get(slot)==key.Hash&&self.Keys.Get(slot)==key.Text){return slot;}
+            pos+=1;if(pos==self.Capacity){pos=0;}
+        }
+        return -1;
+    }
+    pub fn Find(key:string)->int32{return self.Lookup(PrepareKey(key,self.MaxKeyBytes));}
+    pub fn Count()->int32{return self.Keys.Len();}
+    pub fn IsValid()->bool{return self.Valid;}
+    pub fn IsFrozen()->bool{return self.Frozen;}
+    pub fn SlotCount()->int32{return self.Capacity;}
+    pub fn BuildMaxProbe()->int32{return self.MaxProbeUsed;}
+}
+pub fn Create(expected:int32,maxSlots:int32,maxProbes:int32,maxKeyBytes:int32)->Index{
+    // Capacity 2*n+1 in int64: <=1/2 load, no overflow narrowing.
+    const need:int64=(expected as int64)*2+1;
+    const valid=expected>=0&&maxSlots>=1&&maxProbes>=1&&maxKeyBytes>=1&&need<=maxSlots as int64&&need<=2147483647;
+    var slots:int32=0;var probes:int32=0;
+    if(valid){slots=need as int32;probes=maxProbes;if(probes>slots){probes=slots;}}
+    const out:List<int32>=List.New();for i in 0..slots{out.Push(-1);}
+    return new Index{Valid:valid,Frozen:false,Expected:expected,Capacity:slots,MaxProbes:probes,MaxKeyBytes:maxKeyBytes,Slots:out,Keys:List.New(),Hashes:List.New(),MaxProbeUsed:0};
+}

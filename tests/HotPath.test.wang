@@ -1,0 +1,55 @@
+import "../src/Config233.wang" as Config233;
+fn Sheet(rows:int32)->Config233.Sheet{
+    const cells:List<string>=List.New();
+    const header=["comment","id","value","only-server","array","human","id","value","hidden","array","CLIENT","id","value","","levels","TYPE","int64","int64","string","int64[]","SERVER","id","value","secret","levels"];
+    for i in 0..header.Len(){cells.Push(header.Get(i));}
+    for i in 0..rows{cells.Push("");cells.Push(ToString(i));cells.Push(ToString(i+1000));cells.Push("SERVER_ONLY_MARKER");cells.Push("[-9223372036854775808,9223372036854775807]");}
+    return new Config233.Sheet{Width:5,Height:rows+5,Cells:cells};
+}
+@Test
+fn PreparedScalarAndFlatArrayHotPath(){
+    const table=Config233.CompileSheetIndexed(Sheet(257),"Items","CLIENT",1,1310,32768,524,128,64,514);
+    Assert(Config233.Ok(table));AssertEq(Config233.Count(table),257);
+    const id=Config233.PrepareLookupKey("129",64);const field=Config233.PrepareLookupKey("value",64);const levels=Config233.PrepareLookupKey("levels",64);
+    for i in 0..129{
+        AssertEq(Config233.ReadIntegerOr(table,id,field,-1),1129);
+        AssertEq(Config233.ReadArrayLength(table,id,levels),2);
+        AssertEq(Config233.ReadArrayElement(table,id,levels,1).Integer,9223372036854775807);
+    }
+    Assert(!Config233.ReadArrayElement(table,id,levels,2).Ok);
+    const copy=Config233.ReadArray(table,"129","levels");Assert(copy.Ok);copy.Elements.Clear();
+    AssertEq(Config233.ReadArrayLength(table,id,levels),2);
+    Assert(!Config233.ReadPrepared(table,id,Config233.PrepareLookupKey("secret",64)).Ok);
+    Assert(!Config233.SchemaIdentity(table).Contains("secret"));AssertEq(Config233.SourceRevision(table),1);
+    Assert(!Config233.ExportJsonLimited(table,1048576).Text.Contains("SERVER_ONLY_MARKER"));
+}
+@Test
+fn IndexBudgetAndCollisionRefusalPreserveActive(){
+    const db=Config233.NewDatabase("CLIENT");
+    const old=Config233.CompileSheet(Sheet(1),"Items","CLIENT",1,30,4096);Assert(Config233.Ok(old));
+    const tables:List<Config233.CompiledTable>=List.New();tables.Push(old);
+    Assert(Config233.Commit(db,Config233.Prepare(tables,"CLIENT",1,4),0));
+    const tiny=Config233.CompileSheetIndexed(Sheet(257),"Items","CLIENT",2,1310,32768,519,128,64,514);
+    Assert(!Config233.Ok(tiny));AssertEq(Config233.Error(tiny),"index_limit");
+    const arrayLimit=Config233.CompileSheetIndexed(Sheet(257),"Items","CLIENT",2,1310,32768,524,128,64,513);
+    Assert(!Config233.Ok(arrayLimit));
+    // 3 rows =>7 slots; decimal 0,7,13 all hash to initial slot0.
+    // Field index max probe2 remains valid; third ID collision is refused.
+    const colliding=Sheet(3);colliding.Cells.Set(31,"7");colliding.Cells.Set(36,"13");
+    const rejected=Config233.CompileSheetIndexed(colliding,"Items","CLIENT",2,40,4096,14,2,64,6);
+    Assert(!Config233.Ok(rejected));AssertEq(Config233.Error(rejected),"id_index_collision_or_limit");
+    const bad:List<Config233.CompiledTable>=List.New();bad.Push(rejected);
+    Assert(!Config233.Commit(db,Config233.Prepare(bad,"CLIENT",2,4),1));
+    const table=Config233.PrepareLookupKey("Items",64);const id=Config233.PrepareLookupKey("0",64);const field=Config233.PrepareLookupKey("value",64);
+    AssertEq(Config233.ReadActiveIntegerOr(db,table,id,field,-1),1000);AssertEq(Config233.Generation(db),1);
+}
+
+@Test
+fn EmptyArrayAllowedAtZeroAggregateBudget(){
+    const sheet=Sheet(1);sheet.Cells.Set(29,"[]");
+    const empty=Config233.CompileSheetIndexed(sheet,"Items","CLIENT",1,30,4096,10,128,64,0);
+    Assert(Config233.Ok(empty));const id=Config233.PrepareLookupKey("0",64);const levels=Config233.PrepareLookupKey("levels",64);
+    AssertEq(Config233.ReadArrayLength(empty,id,levels),0);
+    const positive=Config233.CompileSheetIndexed(Sheet(1),"Items","CLIENT",1,30,4096,10,128,64,0);
+    Assert(!Config233.Ok(positive));AssertEq(Config233.Error(positive),"invalid_array_or_limit");
+}

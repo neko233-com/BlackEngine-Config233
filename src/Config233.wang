@@ -2,6 +2,7 @@
 // The caller provides a rectangular decoded first worksheet, row-major.
 import Csv;
 import JsonWire;
+import "ConfigIndex.wang" as ConfigIndex;
 
 pub class Sheet {
     Width:int32;
@@ -15,14 +16,51 @@ pub class Scalar {
     Integer:int64;
     Boolean:bool;
 }
+// Typed column data is immutable after authoring. Text always holds exact
+// wire/lexical value; numeric/bool lanes exist only for their own kinds.
+class Column {
+    Kind:string;ElementKind:string;Text:List<string>;Integers:List<int64>;Booleans:List<bool>;
+    Starts:List<int32>;Counts:List<int32>;ArrayText:List<string>;
+    ArrayIntegers:List<int64>;ArrayBooleans:List<bool>;
+    fn AddAtomic(value:Scalar){
+        self.Text.Push(value.Text);
+        if(self.Kind=="int32"||self.Kind=="int64"){self.Integers.Push(value.Integer);}
+        else if(self.Kind=="bool"){self.Booleans.Push(value.Boolean);}
+    }
+    fn AddArray(text:string,values:ArrayValue)->bool{
+        const start=self.ArrayText.Len();if(values.Elements.Len()>2147483647-start){return false;}
+        self.Starts.Push(start);self.Counts.Push(values.Elements.Len());self.Text.Push(text);
+        const base=self.ElementKind;
+        for i in 0..values.Elements.Len(){
+            const scalar=values.Elements.Get(i);self.ArrayText.Push(scalar.Text);
+            if(base=="int32"||base=="int64"){self.ArrayIntegers.Push(scalar.Integer);}
+            else if(base=="bool"){self.ArrayBooleans.Push(scalar.Boolean);}
+        }
+        return true;
+    }
+    fn GetAtomic(row:int32)->Scalar{
+        var n:int64=0;var b=false;
+        if(self.Kind=="int32"||self.Kind=="int64"){n=self.Integers.Get(row);}
+        else if(self.Kind=="bool"){b=self.Booleans.Get(row);}
+        return new Scalar{Ok:true,Kind:self.Kind,Text:self.Text.Get(row),Integer:n,Boolean:b};
+    }
+    fn GetElement(row:int32,element:int32)->Scalar{
+        if(!self.Kind.EndsWith("[]")||element<0||element>=self.Counts.Get(row)){return Invalid();}
+        const at=self.Starts.Get(row)+element;const base=self.ElementKind;
+        var n:int64=0;var b=false;
+        if(base=="int32"||base=="int64"){n=self.ArrayIntegers.Get(at);}else if(base=="bool"){b=self.ArrayBooleans.Get(at);}
+        return new Scalar{Ok:true,Kind:base,Text:self.ArrayText.Get(at),Integer:n,Boolean:b};
+    }
+}
+fn NewColumn(kind:string)->Column{var base="";if(kind.EndsWith("[]")){base=kind.Substr(0,kind.Len()-2);}return new Column{Kind:kind,ElementKind:base,Text:List.New(),Integers:List.New(),Booleans:List.New(),Starts:List.New(),Counts:List.New(),ArrayText:List.New(),ArrayIntegers:List.New(),ArrayBooleans:List.New()};}
 pub class CompiledTable {
-    private ok:bool;private error:string;private side:string;private name:string;private revision:int64;
-    private names:List<string>;private kinds:List<string>;private data:List<string>;
-    private ids:Map<string,int32>;private fieldIndex:Map<string,int32>;
+    private ok:bool;private error:string;private side:string;private name:string;private revision:int64;private schemaIdentity:string;
+    private names:List<string>;private kinds:List<string>;private columns:List<Column>;
+    private ids:ConfigIndex.Index;private fieldIndex:ConfigIndex.Index;
     private rows:int32;
 }
 fn EmptyTable(reason:string)->CompiledTable{
-    return new CompiledTable{ok:false,error:reason,side:"",name:"",revision:-1,names:List.New(),kinds:List.New(),data:List.New(),ids:Map.New(),fieldIndex:Map.New(),rows:0};
+    return new CompiledTable{ok:false,error:reason,side:"",name:"",revision:-1,schemaIdentity:"",names:List.New(),kinds:List.New(),columns:List.New(),ids:ConfigIndex.Create(0,1,1,1),fieldIndex:ConfigIndex.Create(0,1,1,1),rows:0};
 }
 fn Symbol(value:string)->bool{
     if(value.Len()<1||value.Len()>128){return false;}
@@ -101,16 +139,20 @@ fn ParseAtomic(text:string,kind:string)->Scalar{
 }
 pub class ArrayValue {Ok:bool;Elements:List<Scalar>;}
 fn BadArray()->ArrayValue{return new ArrayValue{Ok:false,Elements:List.New()};}
-fn ParseArray(text:string,kind:string)->ArrayValue{
-    if(!kind.EndsWith("[]")||text.Len()>1048576){return BadArray();}
+fn ParseArray(text:string,kind:string,maxElements:int64)->ArrayValue{
+    if(!kind.EndsWith("[]")||text.Len()>1048576||maxElements<0){return BadArray();}
+    var allowed:int32=8192;if(maxElements<8192){allowed=maxElements as int32;}
     const base=kind.Substr(0,kind.Len()-2);const raw=text.AsBytes();
     if(raw.Len()>1048576){return BadArray();}
-    // Explicit bounded cell profile: <=8192 values, 16385 tokens.
-    const scan=JsonWire.scan_window(raw,0,raw.Len(),1048576,1,16385);
+    // The scan token budget enforces remaining aggregate value count before
+    // allocating any decoded element. Empty [] needs exactly two tokens.
+    // allowed≤8192, so 2*allowed+1≤16385 (checked by construction).
+    var maxTokens:int32=2;if(allowed>0){maxTokens=2*allowed+1;}
+    const scan=JsonWire.scan_window(raw,0,raw.Len(),1048576,1,maxTokens);
     if(!scan.ok||scan.tokens.Len()<2||scan.tokens.Get(0).kind!="array_start"||scan.tokens.Get(scan.tokens.Len()-1).kind!="array_end"){return BadArray();}
     const out:List<Scalar>=List.New();var i:int32=1;
     while(i<scan.tokens.Len()-1){
-        if(out.Len()>=8192){return BadArray();}
+        if(out.Len()>=allowed){return BadArray();}
         const item=scan.tokens.Get(i);var value="";
         if(base=="string"){
             if(item.kind!="string"){return BadArray();}
@@ -126,21 +168,22 @@ fn ParseArray(text:string,kind:string)->ArrayValue{
     }
     return new ArrayValue{Ok:true,Elements:out};
 }
-fn ParseScalar(text:string,kind:string)->Scalar{
-    if(kind.EndsWith("[]")){
-        if(!ParseArray(text,kind).Ok){return Invalid();}
-        return new Scalar{Ok:true,Kind:kind,Text:text,Integer:0,Boolean:false};
-    }
-    return ParseAtomic(text,kind);
-}
+fn Counted(text:string)->string{return ToString(text.Len())+":"+text;}
 fn Cell(sheet:Sheet,row:int32,col:int32)->string{return sheet.Cells.Get(row*sheet.Width+col);}
 
 // CLIENT and SERVER are separate invocations. Only the selected projection's
 // values are retained. Both schemas are structurally validated, but no hidden
 // cell contents are included in diagnostics or emitted artifacts.
 pub fn CompileSheet(sheet:Sheet,tableName:string,side:string,revision:int64,maxCells:int64,maxUtf8Bytes:int64)->CompiledTable{
+    // Conservative defaults derive storage from caller's existing cell and
+    // byte limits; users can choose explicit collision/key budgets below.
+    var slots:int64=2147483647;if(maxCells>=1&&maxCells<=1073741822){slots=maxCells*2+2;}
+    var keyBytes:int32=4096;if(maxUtf8Bytes<4096&&maxUtf8Bytes>=1){keyBytes=maxUtf8Bytes as int32;}
+    return CompileSheetIndexed(sheet,tableName,side,revision,maxCells,maxUtf8Bytes,slots as int32,128,keyBytes,maxUtf8Bytes);
+}
+pub fn CompileSheetIndexed(sheet:Sheet,tableName:string,side:string,revision:int64,maxCells:int64,maxUtf8Bytes:int64,maxIndexSlots:int32,maxProbes:int32,maxKeyBytes:int32,maxArrayElements:int64)->CompiledTable{
     if(!Symbol(tableName)||(side!="CLIENT"&&side!="SERVER")||revision<0){return EmptyTable("invalid_identity");}
-    if(sheet.Width<2||sheet.Height<5||maxCells<1||maxUtf8Bytes<1){return EmptyTable("invalid_sheet");}
+    if(sheet.Width<2||sheet.Height<5||maxCells<1||maxUtf8Bytes<1||maxIndexSlots<1||maxProbes<1||maxKeyBytes<1||maxArrayElements<0){return EmptyTable("invalid_sheet");}
     const cells:int64=(sheet.Width as int64)*(sheet.Height as int64);
     if(cells>maxCells||cells>2147483647||cells!=sheet.Cells.Len() as int64){return EmptyTable("cell_limit_or_shape");}
     var used:int64=0;
@@ -170,21 +213,44 @@ pub fn CompileSheet(sheet:Sheet,tableName:string,side:string,revision:int64,maxC
             idColumn=col;idSelected=out.names.Len();
         }
         var name=c;if(side=="SERVER"){name=s;}
-        if(name!=""){out.fieldIndex.Set(name,out.names.Len());out.names.Push(name);out.kinds.Push(kind);indexes.Push(col);}
+        if(name!=""){out.names.Push(name);out.kinds.Push(kind);out.columns.Push(NewColumn(kind));indexes.Push(col);}
     }
     if(idColumn<0||idSelected<0){return EmptyTable("missing_id_column");}
+    const rowCount=sheet.Height-5;const colCount=out.names.Len();
+    const slotsNeeded:int64=2*((rowCount as int64)+(colCount as int64))+2;
+    if(slotsNeeded>maxIndexSlots as int64){return EmptyTable("index_limit");}
+    out.ids=ConfigIndex.Create(rowCount,maxIndexSlots,maxProbes,maxKeyBytes);
+    out.fieldIndex=ConfigIndex.Create(colCount,maxIndexSlots,maxProbes,maxKeyBytes);
+    if(!out.ids.IsValid()||!out.fieldIndex.IsValid()){return EmptyTable("index_limit");}
+    for j in 0..colCount{if(out.fieldIndex.Add(out.names.Get(j))!=j){return EmptyTable("field_index_collision_or_limit");}}
+    if(!out.fieldIndex.Seal()){return EmptyTable("field_index_incomplete");}
+    var elements:int64=0;
     for row in 5..sheet.Height{
         var id="";
         for j in 0..indexes.Len(){
-            const value=ParseScalar(Cell(sheet,row,indexes.Get(j)),out.kinds.Get(j));
-            if(!value.Ok){return EmptyTable("invalid_cell");}
-            if(j==idSelected){id=value.Text;if(id==""||id.Trim()!=id){return EmptyTable("invalid_id");}}
-            out.data.Push(value.Text);
+            const text=Cell(sheet,row,indexes.Get(j));const kind=out.kinds.Get(j);const column=out.columns.Get(j);
+            if(kind.EndsWith("[]")){
+                const array=ParseArray(text,kind,maxArrayElements-elements);
+                if(!array.Ok||array.Elements.Len() as int64>maxArrayElements-elements){return EmptyTable("invalid_array_or_limit");}
+                elements+=array.Elements.Len() as int64;
+                if(!column.AddArray(text,array)){return EmptyTable("array_index_limit");}
+            }else{
+                const value=ParseAtomic(text,kind);if(!value.Ok){return EmptyTable("invalid_cell");}
+                if(j==idSelected){id=value.Text;if(id==""||id.Trim()!=id){return EmptyTable("invalid_id");}}
+                column.AddAtomic(value);
+            }
         }
-        if(out.ids.Has(id)){return EmptyTable("duplicate_id");}
-        out.ids.Set(id,out.rows);out.rows+=1;
+        const position=out.ids.Add(id);
+        if(position== -1){return EmptyTable("duplicate_id");}
+        if(position!=out.rows){return EmptyTable("id_index_collision_or_limit");}
+        out.rows+=1;
     }
-    out.ok=true;out.side=side;out.name=tableName;out.revision=revision;return out;
+    if(!out.ids.Seal()){return EmptyTable("id_index_incomplete");}
+    // Exact length-prefixed ASCII schema identity, selected projection only.
+    // No cryptographic trust claim; content equality is checked exactly.
+    const schema:List<string>=List.New();schema.Push("Config233/schema/1;");schema.Push(Counted(side));schema.Push(Counted(tableName));schema.Push(Counted(ToString(out.names.Len())));
+    for j in 0..out.names.Len(){schema.Push(Counted(out.names.Get(j)));schema.Push(Counted(out.kinds.Get(j)));}
+    out.schemaIdentity=schema.Join("");out.ok=true;out.side=side;out.name=tableName;out.revision=revision;return out;
 }
 pub fn CompileTsv(text:string,tableName:string,side:string,revision:int64,maxInputBytes:int32,maxColumns:int32,maxRecordCharacters:int32,maxRecords:int32,maxCells:int64)->CompiledTable{
     const parsed=Csv.ParseLimited(text,"\t",maxInputBytes,maxColumns,maxRecordCharacters,maxRecords);
@@ -204,17 +270,43 @@ pub fn CompileTsv(text:string,tableName:string,side:string,revision:int64,maxInp
 pub fn Ok(table:CompiledTable)->bool{return table.ok;}
 pub fn Error(table:CompiledTable)->string{return table.error;}
 pub fn Count(table:CompiledTable)->int32{return table.rows;}
-pub fn HasId(table:CompiledTable,id:string)->bool{return table.ok&&table.ids.Has(id);}
+pub fn SchemaIdentity(table:CompiledTable)->string{return table.schemaIdentity;}
+pub fn SourceRevision(table:CompiledTable)->int64{return table.revision;}
+pub fn PrepareLookupKey(key:string,maxKeyBytes:int32)->ConfigIndex.PreparedKey{return ConfigIndex.PrepareKey(key,maxKeyBytes);}
+pub fn HasId(table:CompiledTable,id:string)->bool{return table.ok&&table.ids.Find(id)>=0;}
 pub fn Read(table:CompiledTable,id:string,field:string)->Scalar{
-    if(!table.ok||!table.ids.Has(id)||!table.fieldIndex.Has(field)){return Invalid();}
-    const f=table.fieldIndex.Get(field);const row=table.ids.Get(id);
-    return ParseScalar(table.data.Get(row*table.names.Len()+f),table.kinds.Get(f));
+    if(!table.ok){return Invalid();}const row=table.ids.Find(id);const f=table.fieldIndex.Find(field);
+    if(row<0||f<0){return Invalid();}return table.columns.Get(f).GetAtomic(row);
 }
-// Detached array values; a reader cannot mutate stored table cells.
+// Prepare stable query keys once (the sole UTF8 hash conversion), then no
+// per-read JSON/TSV parsing or row/array copies. Bounded exact hash compare.
+pub fn ReadPrepared(table:CompiledTable,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey)->Scalar{
+    if(!table.ok){return Invalid();}const row=table.ids.Lookup(id);const f=table.fieldIndex.Lookup(field);
+    if(row<0||f<0){return Invalid();}return table.columns.Get(f).GetAtomic(row);
+}
+pub fn ReadIntegerOr(table:CompiledTable,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey,fallback:int64)->int64{
+    if(!table.ok){return fallback;}const row=table.ids.Lookup(id);const f=table.fieldIndex.Lookup(field);
+    if(row<0||f<0){return fallback;}const col=table.columns.Get(f);
+    if(col.Kind!="int32"&&col.Kind!="int64"){return fallback;}return col.Integers.Get(row);
+}
+pub fn ReadBoolOr(table:CompiledTable,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey,fallback:bool)->bool{
+    if(!table.ok){return fallback;}const row=table.ids.Lookup(id);const f=table.fieldIndex.Lookup(field);
+    if(row<0||f<0){return fallback;}const col=table.columns.Get(f);if(col.Kind!="bool"){return fallback;}return col.Booleans.Get(row);
+}
+pub fn ReadArrayLength(table:CompiledTable,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey)->int32{
+    if(!table.ok){return -1;}const row=table.ids.Lookup(id);const f=table.fieldIndex.Lookup(field);
+    if(row<0||f<0){return -1;}const col=table.columns.Get(f);if(!col.Kind.EndsWith("[]")){return -1;}return col.Counts.Get(row);
+}
+pub fn ReadArrayElement(table:CompiledTable,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey,element:int32)->Scalar{
+    if(!table.ok){return Invalid();}const row=table.ids.Lookup(id);const f=table.fieldIndex.Lookup(field);
+    if(row<0||f<0){return Invalid();}return table.columns.Get(f).GetElement(row,element);
+}
+// Explicit detached array snapshot; hot path uses length and element getters.
 pub fn ReadArray(table:CompiledTable,id:string,field:string)->ArrayValue{
-    if(!table.ok||!table.ids.Has(id)||!table.fieldIndex.Has(field)){return BadArray();}
-    const f=table.fieldIndex.Get(field);const row=table.ids.Get(id);
-    return ParseArray(table.data.Get(row*table.names.Len()+f),table.kinds.Get(f));
+    if(!table.ok){return BadArray();}const row=table.ids.Find(id);const f=table.fieldIndex.Find(field);
+    if(row<0||f<0){return BadArray();}const col=table.columns.Get(f);if(!col.Kind.EndsWith("[]")){return BadArray();}
+    const result:List<Scalar>=List.New();for i in 0..col.Counts.Get(row){result.Push(col.GetElement(row,i));}
+    return new ArrayValue{Ok:true,Elements:result};
 }
 pub class ExportResult{Ok:bool;Text:string;Error:string;}
 class OutputParts{
@@ -244,7 +336,7 @@ pub fn ExportJsonLimited(table:CompiledTable,maxOutputBytes:int32)->ExportResult
         for i in 0..table.names.Len(){
             if(i>0&&!out.Add(",")){return ExportFailure("output_limit");}
             if(!out.Quote(table.names.Get(i))||!out.Add(":")){return ExportFailure("output_limit");}
-            const kind=table.kinds.Get(i);const text=table.data.Get(row*table.names.Len()+i);
+            const kind=table.kinds.Get(i);const text=table.columns.Get(i).Text.Get(row);
             if(kind=="string"||kind=="json"){if(!out.Quote(text)){return ExportFailure("output_limit");}}
             else{if(!out.Add(text)){return ExportFailure("output_limit");}}
         }
@@ -269,7 +361,7 @@ pub fn ExportTsv(table:CompiledTable,maxOutputBytes:int32)->ExportResult{
     for row in 0..table.rows{
         const selected:List<string>=List.New();
         for i in 0..table.names.Len(){
-            const text=table.data.Get(row*table.names.Len()+i);
+            const text=table.columns.Get(i).Text.Get(row);
             if(text.Len() as int64>rawBudget){return ExportFailure("output_limit");}
             rawBudget-=text.AsBytes().Len() as int64;if(rawBudget<0){return ExportFailure("output_limit");}selected.Push(text);
         }
@@ -284,7 +376,7 @@ pub fn ExportTsv(table:CompiledTable,maxOutputBytes:int32)->ExportResult{
 // mutable collections. Candidate has a complete table set, not per-table swaps.
 pub class Snapshot {
     private valid:bool;private reason:string;private generation:int64;private side:string;
-    private tables:List<CompiledTable>;private tableIndex:Map<string,int32>;
+    private tables:List<CompiledTable>;private tableIndex:ConfigIndex.Index;
 }
 pub class Database {
     private active:Snapshot;
@@ -292,8 +384,9 @@ pub class Database {
         if(!candidate.valid||expected!=self.active.generation||candidate.generation<=expected||candidate.side!=self.active.side){return false;}
         for i in 0..candidate.tables.Len(){
             const incoming=candidate.tables.Get(i);
-            if(self.active.tableIndex.Has(incoming.name)){
-                const old=self.active.tables.Get(self.active.tableIndex.Get(incoming.name));
+            const oldIndex=self.active.tableIndex.Find(incoming.name);
+            if(oldIndex>=0){
+                const old=self.active.tables.Get(oldIndex);
                 if(incoming.revision<old.revision||!SameSchema(old,incoming)){return false;}
                 if(incoming.revision==old.revision&&!SameData(old,incoming)){return false;}
             }
@@ -302,38 +395,53 @@ pub class Database {
     }
 }
 fn SameSchema(a:CompiledTable,b:CompiledTable)->bool{
-    if(a.names.Len()!=b.names.Len()){return false;}
+    if(a.schemaIdentity!=b.schemaIdentity||a.names.Len()!=b.names.Len()){return false;}
     for i in 0..a.names.Len(){if(a.names.Get(i)!=b.names.Get(i)||a.kinds.Get(i)!=b.kinds.Get(i)){return false;}}
     return true;
 }
 fn SameData(a:CompiledTable,b:CompiledTable)->bool{
-    if(a.rows!=b.rows||a.data.Len()!=b.data.Len()){return false;}
-    for i in 0..a.data.Len(){if(a.data.Get(i)!=b.data.Get(i)){return false;}}
+    if(a.rows!=b.rows||a.columns.Len()!=b.columns.Len()){return false;}
+    for i in 0..a.columns.Len(){const x=a.columns.Get(i);const y=b.columns.Get(i);for row in 0..a.rows{if(x.Text.Get(row)!=y.Text.Get(row)){return false;}}}
     return true;
 }
 fn EmptySnapshot(reason:string,side:string,generation:int64)->Snapshot{
-    return new Snapshot{valid:reason=="",reason:reason,generation:generation,side:side,tables:List.New(),tableIndex:Map.New()};
+    const index=ConfigIndex.Create(0,1,1,1);index.Seal();
+    return new Snapshot{valid:reason=="",reason:reason,generation:generation,side:side,tables:List.New(),tableIndex:index};
 }
 // Caller-supplied complete batch: input table handles are never mutated here.
 // Each table is compiler-created/projection-only; no mutable collection escapes.
 pub fn Prepare(tables:List<CompiledTable>,side:string,generation:int64,maxTables:int32)->Snapshot{
     if((side!="CLIENT"&&side!="SERVER")||generation<1||maxTables<1||tables.Len()>maxTables){return EmptySnapshot("invalid_batch",side,generation);}
-    const stage=EmptySnapshot("",side,generation);
+    return PrepareIndexed(tables,side,generation,maxTables,2147483647,128,4096);
+}
+pub fn PrepareIndexed(tables:List<CompiledTable>,side:string,generation:int64,maxTables:int32,maxIndexSlots:int32,maxProbes:int32,maxKeyBytes:int32)->Snapshot{
+    if((side!="CLIENT"&&side!="SERVER")||generation<1||maxTables<1||tables.Len()>maxTables){return EmptySnapshot("invalid_batch",side,generation);}
+    const stage=EmptySnapshot("",side,generation);stage.tableIndex=ConfigIndex.Create(tables.Len(),maxIndexSlots,maxProbes,maxKeyBytes);
+    if(!stage.tableIndex.IsValid()){return EmptySnapshot("table_index_limit",side,generation);}
     for i in 0..tables.Len(){
         const table=tables.Get(i);
-        if(!table.ok||table.side!=side||stage.tableIndex.Has(table.name)){return EmptySnapshot("invalid_table_batch",side,generation);}
+        if(!table.ok||table.side!=side){return EmptySnapshot("invalid_table_batch",side,generation);}
         // Table owns private storage and exposes no mutator; snapshot copies
         // the outside list only, not each immutable row or index.
-        stage.tableIndex.Set(table.name,i);stage.tables.Push(table);
+        if(stage.tableIndex.Add(table.name)!=i){return EmptySnapshot("table_index_collision_or_duplicate",side,generation);}stage.tables.Push(table);
     }
+    if(!stage.tableIndex.Seal()){return EmptySnapshot("table_index_incomplete",side,generation);}
     return stage;
 }
 pub fn NewDatabase(side:string)->Database{return new Database{active:EmptySnapshot("",side,0)};}
 pub fn Commit(db:Database,candidate:Snapshot,expected:int64)->bool{return db.Activate(candidate,expected);}
 pub fn Generation(db:Database)->int64{return db.active.generation;}
 pub fn ReadActive(db:Database,table:string,id:string,field:string)->Scalar{
-    if(!db.active.tableIndex.Has(table)){return Invalid();}
-    return Read(db.active.tables.Get(db.active.tableIndex.Get(table)),id,field);
+    const index=db.active.tableIndex.Find(table);if(index<0){return Invalid();}
+    return Read(db.active.tables.Get(index),id,field);
+}
+pub fn ReadActivePrepared(db:Database,table:ConfigIndex.PreparedKey,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey)->Scalar{
+    const index=db.active.tableIndex.Lookup(table);if(index<0){return Invalid();}
+    return ReadPrepared(db.active.tables.Get(index),id,field);
+}
+pub fn ReadActiveIntegerOr(db:Database,table:ConfigIndex.PreparedKey,id:ConfigIndex.PreparedKey,field:ConfigIndex.PreparedKey,fallback:int64)->int64{
+    const index=db.active.tableIndex.Lookup(table);if(index<0){return fallback;}
+    return ReadIntegerOr(db.active.tables.Get(index),id,field,fallback);
 }
 // Typed KV values use the same direct field and ID lookup. Missing is distinct
 // from zero/false/empty; no silent cross-kind coercion or default.
@@ -343,22 +451,25 @@ pub fn ReadKv(db:Database,table:string,id:string)->Scalar{return ReadActive(db,t
 // list/reference or nullable semantics in this first profile.
 pub class ReferenceSpec {SourceTable:string;SourceField:string;TargetTable:string;}
 pub fn PrepareChecked(tables:List<CompiledTable>,references:List<ReferenceSpec>,side:string,generation:int64,maxTables:int32,maxReferences:int32,maxReferenceChecks:int64)->Snapshot{
-    const stage=Prepare(tables,side,generation,maxTables);
+    return PrepareCheckedIndexed(tables,references,side,generation,maxTables,maxReferences,maxReferenceChecks,2147483647,128,4096);
+}
+pub fn PrepareCheckedIndexed(tables:List<CompiledTable>,references:List<ReferenceSpec>,side:string,generation:int64,maxTables:int32,maxReferences:int32,maxReferenceChecks:int64,maxIndexSlots:int32,maxProbes:int32,maxKeyBytes:int32)->Snapshot{
+    const stage=PrepareIndexed(tables,side,generation,maxTables,maxIndexSlots,maxProbes,maxKeyBytes);
     if(!stage.valid){return stage;}
     if(maxReferences<0||references.Len()>maxReferences||maxReferenceChecks<0){return EmptySnapshot("reference_limit",side,generation);}
     var checks:int64=0;
     for i in 0..references.Len(){
         const edge=references.Get(i);
-        if(!stage.tableIndex.Has(edge.SourceTable)||!stage.tableIndex.Has(edge.TargetTable)){return EmptySnapshot("unknown_reference_table",side,generation);}
-        const from=stage.tables.Get(stage.tableIndex.Get(edge.SourceTable));
-        const to=stage.tables.Get(stage.tableIndex.Get(edge.TargetTable));
-        if(!from.fieldIndex.Has(edge.SourceField)){return EmptySnapshot("unknown_reference_field",side,generation);}
-        const field=from.fieldIndex.Get(edge.SourceField);const targetId=to.fieldIndex.Get("id");
+        const sourceIndex=stage.tableIndex.Find(edge.SourceTable);const targetIndex=stage.tableIndex.Find(edge.TargetTable);
+        if(sourceIndex<0||targetIndex<0){return EmptySnapshot("unknown_reference_table",side,generation);}
+        const from=stage.tables.Get(sourceIndex);const to=stage.tables.Get(targetIndex);
+        const field=from.fieldIndex.Find(edge.SourceField);const targetId=to.fieldIndex.Find("id");
+        if(field<0||targetId<0){return EmptySnapshot("unknown_reference_field",side,generation);}
         if(from.kinds.Get(field)!=to.kinds.Get(targetId)){return EmptySnapshot("reference_kind_mismatch",side,generation);}
         if(from.rows as int64>maxReferenceChecks-checks){return EmptySnapshot("reference_limit",side,generation);}checks+=from.rows as int64;
         for row in 0..from.rows{
-            const id=from.data.Get(row*from.names.Len()+field);
-            if(!to.ids.Has(id)){return EmptySnapshot("missing_reference",side,generation);}
+            const id=from.columns.Get(field).Text.Get(row);
+            if(to.ids.Find(id)<0){return EmptySnapshot("missing_reference",side,generation);}
         }
     }
     return stage;

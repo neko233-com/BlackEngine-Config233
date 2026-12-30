@@ -1,0 +1,19 @@
+// Reproducible tiny benchmark SOURCE ONLY; no timings yet.
+// Official latest native/VM/WBC runner with host/compiler metadata externally.
+import "../src/ConfigIndex.wang" as Index;
+fn main(){
+    const n:int32=257;const iterations:int32=8192;
+    const strings:List<string>=List.New();const prepared:List<Index.PreparedKey>=List.New();
+    const map:Map<string,int32>=Map.New();const idx=Index.Create(n,515,128,64);
+    for i in 0..n{const key="item_"+ToString(i);strings.Push(key);prepared.Push(Index.PrepareKey(key,64));map.Set(key,i);AssertEq(idx.Add(key),i);}
+    Assert(idx.Seal());AssertEq(idx.SlotCount(),515);AssertEq(idx.BuildMaxProbe(),11);
+    var a:int64=0;var b:int64=0;var c:int64=0;
+    const start=Time.NowUs();
+    for i in 0..iterations{a+=idx.Lookup(prepared.Get(i%n)) as int64;}
+    const end=Time.NowUs();Assert(end>=start);
+    const rawStart=Time.NowUs();for i in 0..iterations{b+=idx.Find(strings.Get(i%n)) as int64;}const rawEnd=Time.NowUs();Assert(rawEnd>=rawStart);
+    const mapStart=Time.NowUs();for i in 0..iterations{c+=map.Get(strings.Get(i%n)) as int64;}const mapEnd=Time.NowUs();Assert(mapEnd>=mapStart);
+    AssertEq(a,b);AssertEq(a,c);
+    Io.Println("keys="+ToString(n)+" slots="+ToString(idx.SlotCount())+" max_build_probe="+ToString(idx.BuildMaxProbe())+" lookups="+ToString(iterations)+" checksum="+ToString(a));
+    Io.Println("prepared_us="+ToString(end-start)+" unprepared_us="+ToString(rawEnd-rawStart)+" ordinary_map_us="+ToString(mapEnd-mapStart));
+}

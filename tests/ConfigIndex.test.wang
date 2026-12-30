@@ -1,0 +1,24 @@
+import "../src/ConfigIndex.wang" as Index;
+@Test
+fn BoundedExactProbeAndNoPartialMutation(){
+    // 2*4+1=9 slots; ASCII a,j,s differ by9 so same initial slot.
+    const t=Index.Create(4,9,2,16);Assert(t.IsValid());AssertEq(t.SlotCount(),9);
+    AssertEq(t.Add("a"),0);AssertEq(t.Add("j"),1);AssertEq(t.Add("a"),-1);
+    AssertEq(t.Add("s"),-2);AssertEq(t.Count(),2);AssertEq(t.BuildMaxProbe(),2);Assert(!t.Seal());
+    AssertEq(t.Add("b"),2);AssertEq(t.Add("d"),3);Assert(t.Seal());
+    AssertEq(t.Find("a"),0);AssertEq(t.Find("j"),1);AssertEq(t.Find("s"),-1);AssertEq(t.Find("missing"),-1);
+    AssertEq(t.Add("e"),-3);
+}
+@Test
+fn EmptyVirtualAndPreparedRepeatedLookup(){
+    const empty=Index.Create(0,1,1,8);Assert(empty.Seal());AssertEq(empty.Find("none"),-1);
+    const huge=Index.Create(2147483647,2147483647,16,32);Assert(!huge.IsValid());AssertEq(huge.SlotCount(),0);
+    const smaller=Index.Create(129,259,128,64);AssertEq(smaller.SlotCount(),259);
+    Assert(!Index.Create(129,258,128,64).IsValid());
+    const t=Index.Create(257,515,128,64);Assert(t.IsValid());
+    for i in 0..257{AssertEq(t.Add("item_"+ToString(i)),i);}Assert(t.Seal());
+    const key=Index.PrepareKey("item_129",64);
+    for i in 0..129{AssertEq(t.Lookup(key),129);}
+    AssertEq(t.BuildMaxProbe(),11);AssertEq(t.Find("item_256"),256);AssertEq(t.Find("item_257"),-1);
+    AssertEq(t.Lookup(Index.PrepareKey("item_129",1)),-1);
+}
