@@ -1,0 +1,30 @@
+import "../src/OoxmlEvents.wang" as Events;
+fn Read(text:string)->Events.EventResult{return Events.Parse(text,4096,8,12,64,2048);}
+@Test
+fn ResolveScopedExpandedNamespaces(){
+    const doc=Read("<?xml version='1.0' encoding='utf-8'?><a:workbook xmlns:a='book' xmlns:r='rel'><a:sheet r:id='r1' id='local'/><inside xmlns='inner' xmlns:r='other'><r:item xml:space='preserve'> A&amp;B&#x4E2D; </r:item></inside><r:last/></a:workbook>");
+    Assert(doc.Ok);AssertEq(doc.Events.Len(),11);
+    AssertEq(doc.Events.Get(0).Uri,"book");AssertEq(doc.Events.Get(1).Uri,"book");
+    AssertEq(doc.Events.Get(1).Attributes.Get(0).Uri,"rel");AssertEq(doc.Events.Get(1).Attributes.Get(0).Local,"id");AssertEq(doc.Events.Get(1).Attributes.Get(1).Uri,"");
+    AssertEq(doc.Events.Get(3).Uri,"inner");AssertEq(doc.Events.Get(4).Uri,"other");
+    AssertEq(doc.Events.Get(4).Attributes.Get(0).Uri,"http://www.w3.org/XML/1998/namespace");
+    AssertEq(doc.Events.Get(5).Text," A&B中 ");AssertEq(doc.Events.Get(8).Uri,"rel");
+}
+@Test
+fn DeclarationsResolvedBeforeNamesAndDefaultDoesNotApplyToAttrs(){
+    const doc=Read("<p:root p:id='first' id='plain' xmlns:p='urn:p' xmlns='urn:def'><child/><child xmlns=''/></p:root>");
+    Assert(doc.Ok);AssertEq(doc.Events.Get(0).Uri,"urn:p");AssertEq(doc.Events.Get(0).Attributes.Get(0).Uri,"urn:p");AssertEq(doc.Events.Get(0).Attributes.Get(1).Uri,"");
+    AssertEq(doc.Events.Get(1).Uri,"urn:def");AssertEq(doc.Events.Get(3).Uri,"");
+}
+@Test
+fn RejectUnknownPrefixDuplicateExpandedAndUnsafeMarkup(){
+    for xml in ["<p:a/>","<a p:x='1'/>","<a xmlns:p='u' xmlns:q='u' p:x='1' q:x='2'/>","<a xmlns:xml='wrong'/>","<a xmlns:p=''/>","<a xmlns:p='http://www.w3.org/XML/1998/namespace'/>","<a xmlns='http://www.w3.org/2000/xmlns/'/>","<a xmlns:p='u'><p:b></b></a>","<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///secret'>]><a>&x;</a>","<a>&unknown;</a>","<a>&#0;</a>","<a>&#xD800;</a>","<a>]]></a>","<a><![CDATA[x]]></a>","<a/><b/>","<a><!--bad--comment--></a>"]{const result=Read(xml);Assert(!result.Ok);AssertEq(result.Events.Len(),0);}
+}
+@Test
+fn BoundedEventDepthAttributeTextAndInput(){
+    Assert(!Events.Parse("<a><b/></a>",100,1,4,64,64).Ok);
+    Assert(!Events.Parse("<a x='1' y='2'/>",100,4,1,64,64).Ok);
+    Assert(!Events.Parse("<a/>",100,4,4,1,64).Ok);
+    Assert(!Events.Parse("<a>abc</a>",100,4,4,64,2).Ok);
+    Assert(!Events.Parse("<a/>",3,4,4,64,3).Ok);
+}

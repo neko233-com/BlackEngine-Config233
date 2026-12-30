@@ -1,0 +1,60 @@
+// Pure optional authoring helpers. No XML/ZIP parser or file I/O claim.
+pub class Coordinate {Ok:bool;Row:int32;Column:int32;}
+fn BadCoordinate()->Coordinate{return new Coordinate{Ok:false,Row:0,Column:0};}
+// OOXML A1 physical coordinate, not named range/$ absolute syntax.
+pub fn CellCoordinate(reference:string,maxRows:int32,maxColumns:int32)->Coordinate{
+    if(maxRows<1||maxRows>1048576||maxColumns<1||maxColumns>16384||reference.Len()<2||reference.Len()>10){return BadCoordinate();}
+    var pos:int32=0;var col:int32=0;
+    while(pos<reference.Len()){
+        const c="ABCDEFGHIJKLMNOPQRSTUVWXYZ".IndexOf(reference.Substr(pos,1));if(c<0){break;}
+        const v=(c as int32)+1;if(col>(maxColumns-v)/26||v>maxColumns){return BadCoordinate();}
+        col=col*26+v;if(col>maxColumns){return BadCoordinate();}pos+=1;
+    }
+    if(col==0||pos==reference.Len()||reference.Substr(pos,1)=="0"){return BadCoordinate();}
+    var row:int32=0;
+    while(pos<reference.Len()){
+        const d="0123456789".IndexOf(reference.Substr(pos,1));if(d<0){return BadCoordinate();}
+        const n=d as int32;if(n>maxRows||row>(maxRows-n)/10){return BadCoordinate();}
+        row=row*10+n;pos+=1;
+    }
+    if(row<1){return BadCoordinate();}return new Coordinate{Ok:true,Row:row,Column:col};
+}
+pub class PartPath{Ok:bool;Name:string;}
+fn BadPart()->PartPath{return new PartPath{Ok:false,Name:""};}
+// Narrow OPC ASCII URI path profile. Refuse encoded/relative dot traversal,
+// absolute filesystem, scheme, query, fragment, drive and backslash.
+// A leading slash means OPC package root, never local filesystem.
+fn ValidPart(name:string)->bool{
+    if(name.Len()<1||name.Len()>512||name.StartsWith("/")||name.EndsWith("/")){return false;}
+    const segments=name.Split("/");
+    for i in 0..segments.Len(){
+        const segment=segments.Get(i);if(segment==""||segment=="."||segment==".."){return false;}
+        for j in 0..segment.Len(){
+            if("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-".IndexOf(segment.Substr(j,1))<0){return false;}
+        }
+    }
+    return true;
+}
+pub fn ResolvePart(sourcePart:string,target:string,targetMode:string)->PartPath{
+    if(targetMode!=""&&targetMode!="Internal"){return BadPart();}
+    if(sourcePart!=""&&!ValidPart(sourcePart)){return BadPart();}
+    if(target.Len()<1||target.Len()>512){return BadPart();}
+    var resolved=target;
+    if(target.StartsWith("/")){resolved=target.Substr(1,target.Len()-1);}
+    else if(sourcePart!=""){
+        var slash:int32= -1;for i in 0..sourcePart.Len(){if(sourcePart.Substr(i,1)=="/"){slash=i;}}
+        if(slash>=0){resolved=sourcePart.Substr(0,slash+1)+target;}
+    }
+    if(!ValidPart(resolved)){return BadPart();}
+    return new PartPath{Ok:true,Name:resolved};
+}
+// Derive exactly the source part's relationship part. For package root the
+// standard relationships part is _rels/.rels.
+pub fn RelationshipPart(sourcePart:string)->PartPath{
+    if(sourcePart==""){return new PartPath{Ok:true,Name:"_rels/.rels"};}
+    if(!ValidPart(sourcePart)){return BadPart();}
+    var slash:int32= -1;for i in 0..sourcePart.Len(){if(sourcePart.Substr(i,1)=="/"){slash=i;}}
+    var result="_rels/"+sourcePart+".rels";
+    if(slash>=0){result=sourcePart.Substr(0,slash+1)+"_rels/"+sourcePart.Substr(slash+1,sourcePart.Len()-slash-1)+".rels";}
+    if(!ValidPart(result)){return BadPart();}return new PartPath{Ok:true,Name:result};
+}

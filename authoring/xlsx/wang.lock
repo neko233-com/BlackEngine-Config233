@@ -1,0 +1,57 @@
+version = 3
+
+[[packages]]
+name = "Archive"
+git = "https://github.com/neko233-com/wang-archive"
+selector = "branch"
+tag = "main"
+commit = "a4d05fb8a285f1528194691bb8a196fa28f7ecf2"
+
+[[packages]]
+name = "ByteCodec"
+git = "https://github.com/neko233-com/wang-bytes"
+selector = "branch"
+tag = "main"
+commit = "e5fda831df8bcdfb8f518cdf58fb2223ad042fce"
+
+[[packages]]
+name = "Config233"
+git = "https://github.com/neko233-com/BlackEngine-Config233"
+selector = "branch"
+tag = "main"
+commit = "b39283e40ce9fd8f107f9a4221edab62bda60f64"
+
+[[packages]]
+name = "Csv"
+git = "https://github.com/neko233-com/wang-csv"
+selector = "branch"
+tag = "main"
+commit = "ca2fb947385c5aa77284bcd0f6bec5053c87b555"
+
+[[packages]]
+name = "Crc"
+git = "https://github.com/neko233-com/wang-crc"
+selector = "branch"
+tag = "main"
+commit = "59e6b5d38eb1f73e8bf82d0866f1750c420e6df6"
+
+[[packages]]
+name = "Deflate"
+git = "https://github.com/neko233-com/wang-deflate"
+selector = "branch"
+tag = "main"
+commit = "0880cc5f605f28c75a9fef538bb67b2963e4005b"
+
+[[packages]]
+name = "WangCrypto"
+git = "https://github.com/neko233-com/wang-crypto"
+selector = "branch"
+tag = "main"
+commit = "83ae2d63ab07885f8a6dbfa0d84028f18493f71d"
+
+[[packages]]
+name = "WangJson"
+git = "https://github.com/neko233-com/wang-json"
+selector = "branch"
+tag = "main"
+commit = "773cb30ac82968053c8108b3193bffce6f522b84"

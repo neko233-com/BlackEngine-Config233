@@ -1,0 +1,576 @@
+// Optional authoring-only XLSX reader. Strict small OOXML profile; no OS,
+// network, formula evaluation, ZIP extraction, or runtime archive dependency.
+import Archive;
+import Config233;
+import "./XlsxPrimitives.wang" as Paths;
+import "./OoxmlEvents.wang" as Xml;
+import Utf8;
+
+pub class Limits{
+    MaxZipBytes:int32;MaxOutputBytes:int32;MaxEntries:int32;
+    MaxXmlBytes:int32;MaxEvents:int32;MaxTextBytes:int32;
+    MaxRows:int32;MaxColumns:int32;MaxCells:int64;MaxUtf8Bytes:int64;
+    MaxSharedStrings:int32;
+}
+pub class SheetResult {Ok:bool;Error:string;Sheet:Config233.Sheet;}
+pub class CompileResult {Ok:bool;Error:string;Table:Config233.CompiledTable;}
+fn emptySheet()->Config233.Sheet{return new Config233.Sheet{Width:0,Height:0,Cells:List.New()};}
+fn bad(code:string)->SheetResult{return new SheetResult{Ok:false,Error:code,Sheet:emptySheet()};}
+fn validLimits(l:Limits)->bool{
+    return l.MaxZipBytes>=22&&l.MaxZipBytes<=8388608&&l.MaxOutputBytes>=1&&l.MaxOutputBytes<=8388608&&
+        l.MaxEntries>=1&&l.MaxEntries<=4096&&l.MaxXmlBytes>=1&&l.MaxXmlBytes<=l.MaxOutputBytes&&
+        l.MaxEvents>=1&&l.MaxEvents<=262144&&l.MaxTextBytes>=1&&l.MaxTextBytes<=l.MaxXmlBytes&&
+        l.MaxRows>=5&&l.MaxRows<=1048576&&l.MaxColumns>=2&&l.MaxColumns<=16384&&
+        l.MaxCells>=10&&l.MaxCells<=1048576&&l.MaxUtf8Bytes>=1&&l.MaxUtf8Bytes<=8388608&&
+        l.MaxSharedStrings>=0&&l.MaxSharedStrings<=262144;
+}
+fn ctUri()->string{return "http://schemas.openxmlformats.org/package/2006/content-types";}
+fn pkgRel()->string{return "http://schemas.openxmlformats.org/package/2006/relationships";}
+fn offRel()->string{return "http://schemas.openxmlformats.org/officeDocument/2006/relationships";}
+fn sheetUri()->string{return "http://schemas.openxmlformats.org/spreadsheetml/2006/main";}
+fn xmlUri()->string{return "http://www.w3.org/XML/1998/namespace";}
+fn mainType()->string{return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";}
+fn sheetType()->string{return "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";}
+fn sharedType()->string{return "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";}
+fn relType()->string{return "application/vnd.openxmlformats-package.relationships+xml";}
+fn white(text:string)->bool{
+    const b=text.AsBytes();for i in 0..b.Len(){if(b[i]!=32&&b[i]!=9&&b[i]!=10&&b[i]!=13){return false;}}return true;
+}
+fn whole(text:string,max:int32,nonzero:bool)->int32{
+    if(text.Len()<1||text.Len()>10||(text.Len()>1&&text.StartsWith("0"))){return -1;}
+    var value:int32=0;for i in 0..text.Len(){
+        const d="0123456789".IndexOf(text.Substr(i,1)) as int32;
+        if(d<0||d>max||value>(max-d)/10){return -1;}
+        value=value*10+d;
+    }
+    if(nonzero&&value==0){return -1;}return value;
+}
+fn digit(c:string)->bool{return c.Len()==1&&"0123456789".IndexOf(c)>=0;}
+
+// Decimal text is preserved, not parsed through binary floating point. Numeric
+// Excel cells above the exact integer carrier boundary require text instead.
+fn number(text:string)->bool{
+    const n=text.Len();if(n<1||n>128){return false;}
+    var pos:int32=0;if(text.StartsWith("-")){pos=1;}
+    const start=pos;
+    while(pos<n&&digit(text.Substr(pos,1))){pos+=1;}
+    if(pos==start||(pos-start>1&&text.Substr(start,1)=="0")){return false;}
+    const integer=text.Substr(start,pos-start);var fraction="";
+    if(pos<n&&text.Substr(pos,1)=="."){
+        pos+=1;const fstart=pos;while(pos<n&&digit(text.Substr(pos,1))){pos+=1;}
+        if(pos==fstart){return false;}fraction=text.Substr(fstart,pos-fstart);
+    }
+    var exponent:int32=0;
+    if(pos<n&&(text.Substr(pos,1)=="e"||text.Substr(pos,1)=="E")){
+        pos+=1;var neg=false;
+        if(pos<n&&(text.Substr(pos,1)=="+"||text.Substr(pos,1)=="-")){neg=text.Substr(pos,1)=="-";pos+=1;}
+        const estart=pos;
+        while(pos<n&&digit(text.Substr(pos,1))){
+            const d="0123456789".IndexOf(text.Substr(pos,1)) as int32;
+            if(exponent>(1000-d)/10){return false;}exponent=exponent*10+d;pos+=1;
+        }
+        if(pos==estart){return false;}if(neg){exponent= -exponent;}
+    }
+    if(pos!=n){return false;}
+    const digits=integer+fraction;var first:int32=0;
+    while(first<digits.Len()&&digits.Substr(first,1)=="0"){first+=1;}
+    if(first==digits.Len()){return true;}
+    const decimal=integer.Len()+exponent-first;
+    if(decimal<16){return true;}if(decimal>16){return false;}
+    const bound="9007199254740991";
+    for i in 0..16{
+        var c="0";if(first+i<digits.Len()){c=digits.Substr(first+i,1);}
+        const a="0123456789".IndexOf(c);const b="0123456789".IndexOf(bound.Substr(i,1));
+        if(a<b){return true;}if(a>b){return false;}
+    }
+    var at=first+16;while(at<digits.Len()){if(digits.Substr(at,1)!="0"){return false;}at+=1;}
+    return true;
+}
+
+class Cursor{
+    Events:List<Xml.Event>;Pos:int32;
+    fn at(kind:string,uri:string,local:string)->bool{
+        if(self.Pos>=self.Events.Len()){return false;}
+        const e=self.Events.Get(self.Pos);return e.Kind==kind&&e.Uri==uri&&e.Local==local;
+    }
+    fn attr(uri:string,local:string)->string{
+        if(self.Pos>=self.Events.Len()){return "";}const attrs=self.Events.Get(self.Pos).Attributes;
+        for i in 0..attrs.Len(){const a=attrs.Get(i);if(a.Uri==uri&&a.Local==local){return a.Value;}}
+        return "";
+    }
+    fn hasAttr(uri:string,local:string)->bool{
+        if(self.Pos>=self.Events.Len()){return false;}const attrs=self.Events.Get(self.Pos).Attributes;
+        for i in 0..attrs.Len(){const a=attrs.Get(i);if(a.Uri==uri&&a.Local==local){return true;}}
+        return false;
+    }
+    fn attrs()->int32{if(self.Pos>=self.Events.Len()){return -1;}return self.Events.Get(self.Pos).Attributes.Len();}
+    fn go(){self.Pos+=1;}
+    fn whitespace(){
+        while(self.Pos<self.Events.Len()&&self.Events.Get(self.Pos).Kind=="text"&&white(self.Events.Get(self.Pos).Text)){self.Pos+=1;}
+    }
+    fn take(kind:string,uri:string,local:string)->bool{
+        self.whitespace();if(!self.at(kind,uri,local)){return false;}self.go();return true;
+    }
+    fn skip(uri:string,local:string)->bool{
+        if(!self.at("start",uri,local)){return false;}
+        var depth:int32=0;
+        while(self.Pos<self.Events.Len()){
+            const e=self.Events.Get(self.Pos);self.go();
+            if(e.Kind=="start"){
+                if(e.Uri!=uri||e.Local=="f"||e.Local=="formula"||e.Local=="formula1"||e.Local=="formula2"){return false;}
+                for i in 0..e.Attributes.Len(){
+                    const a=e.Attributes.Get(i);
+                    if(a.Uri==offRel()||(a.Uri==""&&a.Local=="style"&&a.Value!="0")){return false;}
+                }
+                depth+=1;
+            }else if(e.Kind=="end"){if(e.Uri!=uri){return false;}depth-=1;if(depth==0){return true;}}
+        }return false;
+    }
+}
+class Text {Ok:bool;Value:string;}
+fn noText()->Text{return new Text{Ok:false,Value:""};}
+fn textNode(c:Cursor,uri:string,local:string,allowSpace:bool,maxBytes:int32)->Text{
+    if(!c.at("start",uri,local)){return noText();}
+    if(c.attrs()!=0){
+        const space=c.attr(xmlUri(),"space");
+        if(!allowSpace||c.attrs()!=1||!c.hasAttr(xmlUri(),"space")||!(space=="preserve"||space=="default")){return noText();}
+    }
+    c.go();const parts:List<string> = List.New();var bytes:int32=0;
+    while(c.Pos<c.Events.Len()&&c.Events.Get(c.Pos).Kind=="text"){
+        const value=c.Events.Get(c.Pos).Text;const size=value.AsBytes().Len();
+        if(size>maxBytes-bytes){return noText();}bytes+=size;parts.Push(value);c.go();
+    }
+    if(!c.at("end",uri,local)){return noText();}c.go();
+    return new Text{Ok:true,Value:parts.Join("")};
+}
+fn parseXml(hex:string,l:Limits)->Xml.EventResult{
+    if(hex.Len()/2>l.MaxXmlBytes){return new Xml.EventResult{Ok:false,Error:"xml_limit",Events:List.New()};}
+    const data=Crypto.HexDecodeBytes(hex);
+    if(!Utf8.valid(data)){return new Xml.EventResult{Ok:false,Error:"invalid_utf8",Events:List.New()};}
+    return Xml.Parse(data.AsString(),l.MaxXmlBytes,64,128,l.MaxEvents,l.MaxTextBytes);
+}
+class Parts {Ok:bool;Names:Map<string,string>;}
+fn parts(z:Archive.Zip)->Parts{
+    const names:Map<string,string> = Map.New();
+    for i in 0..z.Entries.Len(){
+        const e=z.Entries.Get(i);
+        if(e.Encrypted||e.AesEncrypted||!(e.Method==0||e.Method==8)||e.Name.EndsWith("/")||names.Has(e.Name)){
+            return new Parts{Ok:false,Names:Map.New()};
+        }
+        if(e.Name!="[Content_Types].xml"){
+            const checked=Paths.ResolvePart("",e.Name,"Internal");if(!checked.Ok||checked.Name!=e.Name){return new Parts{Ok:false,Names:Map.New()};}
+        }
+        names.Set(e.Name,e.DataHex);
+    }
+    return new Parts{Ok:true,Names:names};
+}
+class Types {Ok:bool;Overrides:Map<string,string>;Defaults:Map<string,string>;}
+fn badTypes()->Types{return new Types{Ok:false,Overrides:Map.New(),Defaults:Map.New()};}
+fn supportedType(t:string)->bool{
+    return t==mainType()||t==sheetType()||t==sharedType()||t==relType()||t=="application/xml"||
+        t=="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"||
+        t=="application/vnd.openxmlformats-officedocument.theme+xml"||
+        t=="application/vnd.openxmlformats-package.core-properties+xml"||
+        t=="application/vnd.openxmlformats-officedocument.extended-properties+xml";
+}
+fn types(hex:string,l:Limits)->Types{
+    const parsed=parseXml(hex,l);if(!parsed.Ok){return badTypes();}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",ctUri(),"Types")||c.attrs()!=0){return badTypes();}c.go();
+    const overrideMap:Map<string,string> = Map.New();const defaults:Map<string,string> = Map.New();
+    c.whitespace();
+    while(c.at("start",ctUri(),"Default")||c.at("start",ctUri(),"Override")){
+        const isDefault=c.at("start",ctUri(),"Default");const local=c.Events.Get(c.Pos).Local;
+        const mime=c.attr("","ContentType");
+        if(c.attrs()!=2||!supportedType(mime)){return badTypes();}
+        if(isDefault){
+            const ext=c.attr("","Extension");
+            if(!(ext=="xml"||ext=="rels")||defaults.Has(ext)||!((ext=="xml"&&mime=="application/xml")||(ext=="rels"&&mime==relType()))){return badTypes();}
+            defaults.Set(ext,mime);
+        }else{
+            const raw=c.attr("","PartName");const path=Paths.ResolvePart("",raw,"Internal");
+            if(!raw.StartsWith("/")||!path.Ok||overrideMap.Has(path.Name)){return badTypes();}
+            overrideMap.Set(path.Name,mime);
+        }
+        c.go();if(!c.take("end",ctUri(),local)){return badTypes();}c.whitespace();
+    }
+    if(!c.take("end",ctUri(),"Types")||c.Pos!=c.Events.Len()){return badTypes();}
+    return new Types{Ok:true,Overrides:overrideMap,Defaults:defaults};
+}
+fn contentType(t:Types,name:string)->string{
+    if(t.Overrides.Has(name)){return t.Overrides.Get(name);}
+    if(name.EndsWith(".xml")&&t.Defaults.Has("xml")){return t.Defaults.Get("xml");}
+    if(name.EndsWith(".rels")&&t.Defaults.Has("rels")){return t.Defaults.Get("rels");}
+    return "";
+}
+class Relation {Id:string;Type:string;Target:string;}
+class Relations {Ok:bool;Rows:List<Relation>;ById:Map<string,int32>;}
+fn badRelations()->Relations{return new Relations{Ok:false,Rows:List.New(),ById:Map.New()};}
+fn expectedType(kind:string,root:bool)->string{
+    if(root){
+        if(kind==offRel()+"/officeDocument"){return mainType();}
+        if(kind==pkgRel()+"/metadata/core-properties"){return "application/vnd.openxmlformats-package.core-properties+xml";}
+        if(kind==offRel()+"/extended-properties"){return "application/vnd.openxmlformats-officedocument.extended-properties+xml";}
+    }else{
+        if(kind==offRel()+"/worksheet"){return sheetType();}
+        if(kind==offRel()+"/sharedStrings"){return sharedType();}
+        if(kind==offRel()+"/styles"){return "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";}
+        if(kind==offRel()+"/theme"){return "application/vnd.openxmlformats-officedocument.theme+xml";}
+    }
+    return "";
+}
+fn relationships(hex:string,source:string,l:Limits,p:Parts,t:Types)->Relations{
+    const parsed=parseXml(hex,l);if(!parsed.Ok){return badRelations();}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",pkgRel(),"Relationships")||c.attrs()!=0){return badRelations();}c.go();c.whitespace();
+    const rows:List<Relation> = List.New();const by:Map<string,int32> = Map.New();const targets:Map<string,bool> = Map.New();
+    const singular:Map<string,bool> = Map.New();
+    while(c.at("start",pkgRel(),"Relationship")){
+        const id=c.attr("","Id");const kind=c.attr("","Type");const raw=c.attr("","Target");
+        const mode=c.attr("","TargetMode");const required=expectedType(kind,source=="");
+        var count:int32=3;if(c.hasAttr("","TargetMode")){count=4;}
+        const target=Paths.ResolvePart(source,raw,mode);
+        if(c.attrs()!=count||!c.hasAttr("","Id")||!c.hasAttr("","Type")||!c.hasAttr("","Target")||
+           id.Len()<1||id.Len()>256||by.Has(id)||required==""||!target.Ok||targets.Has(target.Name)||
+           (c.hasAttr("","TargetMode")&&mode!="Internal")||
+           !p.Names.Has(target.Name)||contentType(t,target.Name)!=required){return badRelations();}
+        if(kind!=offRel()+"/worksheet"){if(singular.Has(kind)){return badRelations();}singular.Set(kind,true);}
+        by.Set(id,rows.Len());targets.Set(target.Name,true);rows.Push(new Relation{Id:id,Type:kind,Target:target.Name});
+        c.go();if(!c.take("end",pkgRel(),"Relationship")){return badRelations();}c.whitespace();
+    }
+    if(!c.take("end",pkgRel(),"Relationships")||c.Pos!=c.Events.Len()){return badRelations();}
+    return new Relations{Ok:true,Rows:rows,ById:by};
+}
+fn oneTarget(r:Relations,kind:string)->string{
+    for i in 0..r.Rows.Len(){const row=r.Rows.Get(i);if(row.Type==kind){return row.Target;}}
+    return "";
+}
+fn knownWorkbookMeta(local:string)->bool{
+    return local=="fileVersion"||local=="workbookPr"||local=="workbookProtection"||local=="bookViews"||local=="calcPr"||local=="definedNames";
+}
+fn workbookFirst(hex:string,l:Limits,rels:Relations)->Text{
+    const parsed=parseXml(hex,l);if(!parsed.Ok){return noText();}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",sheetUri(),"workbook")||c.attrs()!=0){return noText();}c.go();c.whitespace();
+    var first="";var seenSheets=false;const ids:Map<string,bool> = Map.New();const names:Map<string,bool> = Map.New();const numbers:Map<string,bool> = Map.New();
+    while(c.Pos<c.Events.Len()&&!c.at("end",sheetUri(),"workbook")){
+        const e=c.Events.Get(c.Pos);
+        if(e.Kind!="start"||e.Uri!=sheetUri()){return noText();}
+        if(e.Local=="sheets"){
+            if(seenSheets||c.attrs()!=0){return noText();}seenSheets=true;c.go();c.whitespace();
+            while(c.at("start",sheetUri(),"sheet")){
+                const name=c.attr("","name");const num=c.attr("","sheetId");const id=c.attr(offRel(),"id");
+                var allowed:int32=3;if(c.hasAttr("","state")){allowed=4;const state=c.attr("","state");if(!(state=="visible"||state=="hidden"||state=="veryHidden")){return noText();}}
+                if(c.attrs()!=allowed||name.Len()<1||name.Len()>128||whole(num,2147483647,true)<1||id==""||
+                   ids.Has(id)||names.Has(name)||numbers.Has(num)||!rels.ById.Has(id)){return noText();}
+                const r=rels.Rows.Get(rels.ById.Get(id));
+                if(r.Type!=offRel()+"/worksheet"){return noText();}
+                if(first==""){first=r.Target;}
+                ids.Set(id,true);names.Set(name,true);numbers.Set(num,true);c.go();
+                if(!c.take("end",sheetUri(),"sheet")){return noText();}c.whitespace();
+            }
+            if(!c.take("end",sheetUri(),"sheets")){return noText();}
+        }else if(knownWorkbookMeta(e.Local)){
+            // Defined names may encode formulas/external references; only empty
+            // optional definedNames is admitted in this narrow profile.
+            if(e.Local=="definedNames"){
+                if(c.attrs()!=0){return noText();}c.go();if(!c.take("end",sheetUri(),"definedNames")){return noText();}
+            }else if(!c.skip(sheetUri(),e.Local)){return noText();}
+        }else{return noText();}
+        c.whitespace();
+    }
+    if(!c.take("end",sheetUri(),"workbook")||c.Pos!=c.Events.Len()||first==""){return noText();}
+    for i in 0..rels.Rows.Len(){
+        const r=rels.Rows.Get(i);if(r.Type==offRel()+"/worksheet"&&!ids.Has(r.Id)){return noText();}
+    }
+    return new Text{Ok:true,Value:first};
+}
+class Shared {Ok:bool;Values:List<string>;}
+fn badShared()->Shared{return new Shared{Ok:false,Values:List.New()};}
+fn shared(hex:string,l:Limits)->Shared{
+    const parsed=parseXml(hex,l);if(!parsed.Ok){return badShared();}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",sheetUri(),"sst")){return badShared();}
+    var attrs:int32=0;var unique:int32= -1;var total:int32= -1;
+    if(c.hasAttr("","uniqueCount")){attrs+=1;unique=whole(c.attr("","uniqueCount"),l.MaxSharedStrings,false);if(unique<0){return badShared();}}
+    if(c.hasAttr("","count")){attrs+=1;total=whole(c.attr("","count"),2147483647,false);if(total<0){return badShared();}}
+    if(c.attrs()!=attrs){return badShared();}c.go();c.whitespace();
+    const values:List<string> = List.New();var size:int64=0;
+    while(c.at("start",sheetUri(),"si")){
+        if(values.Len()>=l.MaxSharedStrings||c.attrs()!=0){return badShared();}
+        c.go();c.whitespace();const text=textNode(c,sheetUri(),"t",true,l.MaxTextBytes);
+        if(!text.Ok||!c.take("end",sheetUri(),"si")){return badShared();}
+        const n=text.Value.AsBytes().Len() as int64;if(n>l.MaxUtf8Bytes-size){return badShared();}size+=n;values.Push(text.Value);c.whitespace();
+    }
+    if(!c.take("end",sheetUri(),"sst")||c.Pos!=c.Events.Len()||(unique>=0&&unique!=values.Len())||(total>=0&&total<values.Len())){return badShared();}
+    return new Shared{Ok:true,Values:values};
+}
+
+class Cell {Column:int32;Value:string;}
+class Row {Ok:bool;Number:int32;Cells:List<Cell>;}
+fn badRow()->Row{return new Row{Ok:false,Number:0,Cells:List.New()};}
+fn cellValue(c:Cursor,values:List<string>,styles:Styles,l:Limits)->Text{
+    const kind=c.attr("","t");var style:int32=0;
+    if(c.hasAttr("","s")){style=whole(c.attr("","s"),styles.Count-1,false);if(style<0){return noText();}}
+    if(!(kind==""||kind=="n"||kind=="s"||kind=="inlineStr"||kind=="b")){return noText();}
+    // Exact style index exists; numeric/bool uses only General style0.
+    // Plain text may use a declared General or built-in Text49 style, never
+    // arbitrary custom formatting or an unverified nonexistent index.
+    if((kind==""||kind=="n"||kind=="b")&&style!=0){return noText();}
+    if((kind=="s"||kind=="inlineStr")&&!styles.TextStyles.Has(style)){return noText();}
+    c.go();c.whitespace();
+    if(c.at("end",sheetUri(),"c")){
+        if(kind=="s"||kind=="inlineStr"||kind=="b"){return noText();}
+        c.go();return new Text{Ok:true,Value:""};
+    }
+    var result=noText();
+    if(kind=="inlineStr"){
+        if(!c.at("start",sheetUri(),"is")||c.attrs()!=0){return noText();}
+        c.go();c.whitespace();result=textNode(c,sheetUri(),"t",true,l.MaxTextBytes);
+        if(!result.Ok||!c.take("end",sheetUri(),"is")){return noText();}
+    }else{
+        const raw=textNode(c,sheetUri(),"v",false,l.MaxTextBytes);
+        if(!raw.Ok){return noText();}
+        if(kind=="s"){
+            if(values.Len()==0){return noText();}
+            const index=whole(raw.Value,values.Len()-1,false);
+            if(index<0){return noText();}
+            result=new Text{Ok:true,Value:values.Get(index)};
+        }else if(kind=="b"){
+            if(!(raw.Value=="0"||raw.Value=="1")){return noText();}
+            result=new Text{Ok:true,Value:raw.Value};
+        }else{
+            if(!number(raw.Value)){return noText();}
+            result=new Text{Ok:true,Value:raw.Value};
+        }
+    }
+    // No formula, cached formula, rich run, or additional semantic child.
+    if(!c.take("end",sheetUri(),"c")){return noText();}
+    return result;
+}
+fn readRow(c:Cursor,previous:int32,values:List<string>,styles:Styles,l:Limits,remaining:int64)->Row{
+    if(!c.at("start",sheetUri(),"row")){return badRow();}
+    const row=whole(c.attr("","r"),l.MaxRows,true);
+    var allowed:int32=1;if(c.hasAttr("","spans")){allowed=2;}
+    if(row<=previous||c.attrs()!=allowed){return badRow();}
+    c.go();c.whitespace();
+    const cells:List<Cell> = List.New();var last:int32=0;
+    while(c.at("start",sheetUri(),"c")){
+        if(!c.hasAttr("","r")||(cells.Len() as int64)>=remaining){return badRow();}
+        const co=Paths.CellCoordinate(c.attr("","r"),l.MaxRows,l.MaxColumns);
+        var attrs:int32=1;if(c.hasAttr("","t")){attrs+=1;if(c.attr("","t")==""){return badRow();}}
+        if(c.hasAttr("","s")){attrs+=1;}
+        if(!co.Ok||co.Row!=row||co.Column<=last||c.attrs()!=attrs){return badRow();}
+        const value=cellValue(c,values,styles,l);if(!value.Ok){return badRow();}
+        cells.Push(new Cell{Column:co.Column,Value:value.Value});last=co.Column;c.whitespace();
+    }
+    if(!c.take("end",sheetUri(),"row")){return badRow();}
+    return new Row{Ok:true,Number:row,Cells:cells};
+}
+fn maxUsed(row:Row)->int32{
+    var width:int32=0;
+    for i in 0..row.Cells.Len(){const cell=row.Cells.Get(i);if(cell.Value!=""){width=cell.Column;}}
+    return width;
+}
+class Grid{
+    Width:int32;Rows:int32;Bytes:int64;Cells:List<string>;
+    fn append(row:Row,l:Limits,metadata:bool)->bool{
+        const used=maxUsed(row);if(used>self.Width){return false;}
+        if(!metadata&&used==0){return true;}
+        if(self.Rows>=l.MaxRows||(self.Cells.Len() as int64)>l.MaxCells-(self.Width as int64)){return false;}
+        // Count repeated shared references in final rectangular output, not
+        // only the source shared string table's unique bytes.
+        var additional:int64=0;
+        for i in 0..row.Cells.Len(){
+            const cell=row.Cells.Get(i);
+            if(cell.Column<=self.Width){
+                const n=cell.Value.AsBytes().Len() as int64;
+                if(n>l.MaxUtf8Bytes-self.Bytes-additional){return false;}additional+=n;
+            }
+        }
+        var at:int32=0;
+        for col in 1..self.Width+1{
+            if(at<row.Cells.Len()&&row.Cells.Get(at).Column==col){self.Cells.Push(row.Cells.Get(at).Value);at+=1;}
+            else{self.Cells.Push("");}
+        }
+        self.Bytes+=additional;self.Rows+=1;return true;
+    }
+}
+fn sheetData(c:Cursor,values:List<string>,styles:Styles,l:Limits)->SheetResult{
+    if(!c.at("start",sheetUri(),"sheetData")||c.attrs()!=0){return bad("invalid_sheetData");}
+    c.go();c.whitespace();
+    const headers:List<Row> = List.New();var previous:int32=0;var width:int32=0;var remaining=l.MaxCells;
+    // Require explicit first five metadata rows; no inferred or synthetic headers.
+    for i in 1..6{
+        const row=readRow(c,previous,values,styles,l,remaining);
+        if(!row.Ok||row.Number!=i){return bad("missing_metadata_row");}
+        headers.Push(row);remaining-=row.Cells.Len() as int64;previous=row.Number;const w=maxUsed(row);if(w>width){width=w;}c.whitespace();
+    }
+    if(width<2||(width as int64)>l.MaxCells/5){return bad("metadata_width");}
+    const grid=new Grid{Width:width,Rows:0,Bytes:0,Cells:List.New()};
+    for i in 0..headers.Len(){if(!grid.append(headers.Get(i),l,true)){return bad("grid_limit");}}
+    while(c.at("start",sheetUri(),"row")){
+        const row=readRow(c,previous,values,styles,l,remaining);if(!row.Ok){return bad("invalid_row_or_cell");}
+        previous=row.Number;remaining-=row.Cells.Len() as int64;
+        if(!grid.append(row,l,false)){return bad("grid_limit_or_extra_column");}c.whitespace();
+    }
+    if(!c.take("end",sheetUri(),"sheetData")){return bad("invalid_sheetData");}
+    // Explicit owned copy of the completed rectangular string list at the
+    // authoring boundary; never return a parser's borrowed event list.
+    const cells:List<string> = List.New();
+    for i in 0..grid.Cells.Len(){cells.Push(grid.Cells.Get(i));}
+    return new SheetResult{Ok:true,Error:"",Sheet:new Config233.Sheet{Width:grid.Width,Height:grid.Rows,Cells:cells}};
+}
+fn knownWorksheetMeta(local:string)->bool{
+    // Known presentation-only elements. No merges, tables, drawing, hyperlinks,
+    // conditional formatting or named/formula semantic elements admitted.
+    return local=="sheetPr"||local=="dimension"||local=="sheetViews"||local=="sheetFormatPr"||local=="cols"||local=="pageMargins"||local=="printOptions"||local=="pageSetup";
+}
+fn worksheet(hex:string,values:List<string>,styles:Styles,l:Limits)->SheetResult{
+    const parsed=parseXml(hex,l);if(!parsed.Ok){return bad("invalid_worksheet_xml");}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",sheetUri(),"worksheet")||c.attrs()!=0){return bad("invalid_worksheet");}c.go();c.whitespace();
+    var result=bad("missing_sheetData");var seen=false;const optional:Map<string,bool> = Map.New();
+    while(c.Pos<c.Events.Len()&&!c.at("end",sheetUri(),"worksheet")){
+        const e=c.Events.Get(c.Pos);
+        if(e.Kind!="start"||e.Uri!=sheetUri()){return bad("unsupported_worksheet_structure");}
+        if(e.Local=="sheetData"){
+            if(seen){return bad("duplicate_sheetData");}
+            seen=true;result=sheetData(c,values,styles,l);if(!result.Ok){return result;}
+        }else if(knownWorksheetMeta(e.Local)){
+            if(optional.Has(e.Local)){return bad("duplicate_worksheet_metadata");}optional.Set(e.Local,true);
+            if(!c.skip(sheetUri(),e.Local)){return bad("invalid_worksheet_metadata");}
+        }else{return bad("unsupported_worksheet_structure");}
+        c.whitespace();
+    }
+    if(!c.take("end",sheetUri(),"worksheet")||c.Pos!=c.Events.Len()){return bad("invalid_worksheet");}
+    return result;
+}
+
+class Styles {Ok:bool;Count:int32;TextStyles:Map<int32,bool>;}
+fn badStyles()->Styles{return new Styles{Ok:false,Count:0,TextStyles:Map.New()};}
+fn defaultStyles()->Styles{
+    const allowed:Map<int32,bool> = Map.New();allowed.Set(0,true);
+    return new Styles{Ok:true,Count:1,TextStyles:allowed};
+}
+fn customFormats(c:Cursor)->bool{
+    if(!c.at("start",sheetUri(),"numFmts")){return false;}
+    var declared:int32= -1;if(c.hasAttr("","count")){declared=whole(c.attr("","count"),2147483647,false);if(declared<0){return false;}}
+    const ids:Map<int32,bool> = Map.New();var count:int32=0;c.go();c.whitespace();
+    while(c.at("start",sheetUri(),"numFmt")){
+        const id=whole(c.attr("","numFmtId"),2147483647,true);
+        // 0..163 are reserved built-in identifiers; never permit a custom
+        // numFmt to override General0 or Text49.
+        if(c.attrs()!=2||id<164||ids.Has(id)||!c.hasAttr("","formatCode")){return false;}
+        ids.Set(id,true);count+=1;c.go();
+        if(!c.take("end",sheetUri(),"numFmt")){return false;}c.whitespace();
+    }
+    return (declared<0||declared==count)&&c.take("end",sheetUri(),"numFmts");
+}
+fn readXfs(c:Cursor,local:string,baseCount:int32)->Styles{
+    if(!c.at("start",sheetUri(),local)){return badStyles();}
+    var declared:int32= -1;
+    if(c.hasAttr("","count")){declared=whole(c.attr("","count"),2147483647,true);if(declared<1){return badStyles();}}
+    c.go();c.whitespace();
+    const allowed:Map<int32,bool> = Map.New();var count:int32=0;
+    while(c.at("start",sheetUri(),"xf")){
+        const fmt=whole(c.attr("","numFmtId"),2147483647,false);if(fmt<0){return badStyles();}
+        var parent:int32=0;
+        if(c.hasAttr("","xfId")){
+            if(baseCount<1){return badStyles();}
+            parent=whole(c.attr("","xfId"),baseCount-1,false);if(parent<0){return badStyles();}
+        }
+        if(count==0&&(fmt!=0||parent!=0)){return badStyles();}
+        if(c.hasAttr("","applyNumberFormat")){
+            const apply=c.attr("","applyNumberFormat");if(!(apply=="0"||apply=="false"||apply=="1"||apply=="true")){return badStyles();}
+        }
+        if(parent==0&&(fmt==0||fmt==49)){allowed.Set(count,true);}
+        if(!c.skip(sheetUri(),"xf")){return badStyles();}count+=1;c.whitespace();
+    }
+    if(count<1||(declared>=0&&declared!=count)||!c.take("end",sheetUri(),local)){return badStyles();}
+    return new Styles{Ok:true,Count:count,TextStyles:allowed};
+}
+fn parseStyles(parsed:Xml.EventResult)->Styles{
+    if(!parsed.Ok){return badStyles();}
+    const c=new Cursor{Events:parsed.Events,Pos:0};
+    if(!c.at("start",sheetUri(),"styleSheet")){return badStyles();}c.go();c.whitespace();
+    var cell=badStyles();var base=badStyles();var custom=false;
+    while(c.Pos<c.Events.Len()&&!c.at("end",sheetUri(),"styleSheet")){
+        const e=c.Events.Get(c.Pos);if(e.Kind!="start"||e.Uri!=sheetUri()){return badStyles();}
+        if(e.Local=="numFmts"){if(custom||!customFormats(c)){return badStyles();}custom=true;}
+        else if(e.Local=="cellStyleXfs"){if(base.Ok){return badStyles();}base=readXfs(c,e.Local,0);if(!base.Ok){return badStyles();}}
+        else if(e.Local=="cellXfs"){
+            if(cell.Ok||!base.Ok){return badStyles();}
+            cell=readXfs(c,e.Local,base.Count);if(!cell.Ok){return badStyles();}
+        }else if(!c.skip(sheetUri(),e.Local)){return badStyles();}
+        c.whitespace();
+    }
+    if(!cell.Ok||!base.Ok||!c.take("end",sheetUri(),"styleSheet")||c.Pos!=c.Events.Len()){return badStyles();}
+    return cell;
+}
+fn expectedRoot(parsed:Xml.EventResult,ctype:string)->bool{
+    if(!parsed.Ok||parsed.Events.Len()<2){return false;}
+    const e=parsed.Events.Get(0);
+    if(e.Kind!="start"){return false;}
+    if(ctype==sheetType()){return e.Uri==sheetUri()&&e.Local=="worksheet";}
+    if(ctype=="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"){return parseStyles(parsed).Ok;}
+    if(ctype=="application/vnd.openxmlformats-officedocument.theme+xml"){return e.Uri=="http://schemas.openxmlformats.org/drawingml/2006/main"&&e.Local=="theme";}
+    if(ctype=="application/vnd.openxmlformats-package.core-properties+xml"){return e.Uri=="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"&&e.Local=="coreProperties";}
+    if(ctype=="application/vnd.openxmlformats-officedocument.extended-properties+xml"){return e.Uri=="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"&&e.Local=="Properties";}
+    return false;
+}
+fn validatePartInventory(z:Archive.Zip,p:Parts,t:Types,root:Relations,work:Relations,workRel:string,l:Limits,first:string,sharedPart:string,workbook:string,stylePart:string)->bool{
+    const referenced:Map<string,bool> = Map.New();
+    referenced.Set("[Content_Types].xml",true);referenced.Set("_rels/.rels",true);referenced.Set(workRel,true);
+    for i in 0..root.Rows.Len(){referenced.Set(root.Rows.Get(i).Target,true);}
+    for i in 0..work.Rows.Len(){referenced.Set(work.Rows.Get(i).Target,true);}
+    const keys=t.Overrides.Keys();
+    for i in 0..keys.Len(){if(!p.Names.Has(keys.Get(i))||!referenced.Has(keys.Get(i))){return false;}}
+    for i in 0..z.Entries.Len(){
+        const e=z.Entries.Get(i);
+        if(!referenced.Has(e.Name)){return false;}
+        if(e.Name!="[Content_Types].xml"&&contentType(t,e.Name)==""){return false;}
+        // Selected semantic XML already parsed by corresponding reader. Other
+        // allowed parts receive the same bounded no-DTD namespace parser, but
+        // their content is not interpreted, emitted, or used as config values.
+        if(e.Name!="[Content_Types].xml"&&e.Name!="_rels/.rels"&&e.Name!=workRel&&e.Name!=first&&e.Name!=sharedPart&&e.Name!=workbook&&e.Name!=stylePart){
+            const parsed=parseXml(e.DataHex,l);if(!expectedRoot(parsed,contentType(t,e.Name))){return false;}
+        }
+    }
+    return true;
+}
+
+pub fn ParseFirstSheet(workbookBytes:bytes,l:Limits)->SheetResult{
+    if(!validLimits(l)||workbookBytes.Len()>l.MaxZipBytes||workbookBytes.Len()<22){return bad("invalid_limits_or_zip_size");}
+    const z=Archive.ParseLimited(Crypto.HexEncode(workbookBytes),"",l.MaxOutputBytes,l.MaxEntries);
+    if(!z.Ok){return bad("invalid_or_unsupported_zip");}
+    const p=parts(z);
+    if(!p.Ok||!p.Names.Has("[Content_Types].xml")||!p.Names.Has("_rels/.rels")){return bad("invalid_part_inventory");}
+    const t=types(p.Names.Get("[Content_Types].xml"),l);
+    if(!t.Ok||contentType(t,"_rels/.rels")!=relType()){return bad("invalid_content_types");}
+    const root=relationships(p.Names.Get("_rels/.rels"),"",l,p,t);
+    if(!root.Ok){return bad("invalid_package_relationships");}
+    const workbook=oneTarget(root,offRel()+"/officeDocument");
+    if(workbook==""){return bad("missing_workbook");}
+    const workRel=Paths.RelationshipPart(workbook);
+    if(!workRel.Ok||!p.Names.Has(workRel.Name)||contentType(t,workRel.Name)!=relType()){return bad("missing_workbook_relationships");}
+    const work=relationships(p.Names.Get(workRel.Name),workbook,l,p,t);
+    if(!work.Ok){return bad("invalid_workbook_relationships");}
+    const first=workbookFirst(p.Names.Get(workbook),l,work);
+    if(!first.Ok){return bad("invalid_workbook_sheet_order");}
+    const sharedPart=oneTarget(work,offRel()+"/sharedStrings");
+    var table=new Shared{Ok:true,Values:List.New()};
+    if(sharedPart!=""){table=shared(p.Names.Get(sharedPart),l);if(!table.Ok){return bad("invalid_shared_strings");}}
+    const stylePart=oneTarget(work,offRel()+"/styles");var styles=defaultStyles();
+    if(stylePart!=""){styles=parseStyles(parseXml(p.Names.Get(stylePart),l));if(!styles.Ok){return bad("invalid_style_catalog");}}
+    // No extra relationship/document part, macros, unreferenced path or DTD,
+    // even in ignored related parts. First worksheet order is from workbook.
+    if(!validatePartInventory(z,p,t,root,work,workRel.Name,l,first.Value,sharedPart,workbook,stylePart)){return bad("unsupported_part_inventory");}
+    return worksheet(p.Names.Get(first.Value),table.Values,styles,l);
+}
+pub fn CompileFirstSheet(workbookBytes:bytes,tableName:string,side:string,revision:int64,l:Limits)->CompileResult{
+    const imported=ParseFirstSheet(workbookBytes,l);
+    const table=Config233.CompileSheet(imported.Sheet,tableName,side,revision,l.MaxCells,l.MaxUtf8Bytes);
+    if(!imported.Ok){return new CompileResult{Ok:false,Error:imported.Error,Table:table};}
+    return new CompileResult{Ok:Config233.Ok(table),Error:Config233.Error(table),Table:table};
+}

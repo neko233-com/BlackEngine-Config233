@@ -1,0 +1,9 @@
+[package]
+name = "blackengine-config233-xlsx-authoring"
+version = "0.1.0"
+entry = "src/Xlsx.wang"
+description = "Optional bounded pure Wang XLSX first-sheet authoring input for Config233"
+
+[dependencies]
+Config233 = { git = "https://github.com/neko233-com/BlackEngine-Config233", branch = "main" }
+Archive = { git = "https://github.com/neko233-com/wang-archive", branch = "main" }

@@ -1,0 +1,195 @@
+// Original bounded XML 1.0 event subset for the optional OOXML authoring lane.
+// ASCII qualified names; scoped expanded namespaces, no external access/DTD.
+import Utf8;
+
+pub class Attribute {Uri:string;Local:string;Value:string;}
+pub class Event {Kind:string;Uri:string;Local:string;Text:string;Attributes:List<Attribute>;}
+pub class EventResult {Ok:bool;Error:string;Events:List<Event>;}
+class RawAttr {Name:string;Value:string;}
+class Binding {Prefix:string;Uri:string;}
+class Element {Raw:string;Uri:string;Local:string;BindingStart:int32;}
+class Qualified {Ok:bool;Prefix:string;Local:string;}
+class StringValue {Ok:bool;Text:string;}
+fn BadString()->StringValue{return new StringValue{Ok:false,Text:""};}
+fn BadName()->Qualified{return new Qualified{Ok:false,Prefix:"",Local:""};}
+fn Failure(code:string)->EventResult{return new EventResult{Ok:false,Error:code,Events:List.New()};}
+fn XmlUri()->string{return "http://www.w3.org/XML/1998/namespace";}
+fn XmlnsUri()->string{return "http://www.w3.org/2000/xmlns/";}
+fn IsSpace(b:int32)->bool{return b==32||b==9||b==10||b==13;}
+fn NameStart(b:int32)->bool{return (b>=65&&b<=90)||(b>=97&&b<=122)||b==95;}
+fn NamePart(b:int32)->bool{return NameStart(b)||(b>=48&&b<=57)||b==45||b==46;}
+fn QName(raw:string)->Qualified{
+    if(raw.Len()<1||raw.Len()>256){return BadName();}
+    const bytes=raw.AsBytes();var split:int32= -1;
+    for i in 0..bytes.Len(){
+        const b=bytes[i] as int32;
+        if(b==58){if(i==0||i+1==bytes.Len()||split>=0){return BadName();}split=i;}
+        else if(i==0||i==split+1){if(!NameStart(b)){return BadName();}}
+        else if(!NamePart(b)){return BadName();}
+    }
+    if(split<0){return new Qualified{Ok:true,Prefix:"",Local:raw};}
+    return new Qualified{Ok:true,Prefix:bytes.Slice(0,split).AsString(),Local:bytes.Slice(split+1,bytes.Len()).AsString()};
+}
+fn PointAllowed(n:int64)->bool{return n==9||n==10||n==13||(n>=32&&n<=55295)||(n>=57344&&n<=65533)||(n>=65536&&n<=1114111);}
+fn Entity(name:string)->StringValue{
+    if(name=="amp"){return new StringValue{Ok:true,Text:"&"};}
+    if(name=="lt"){return new StringValue{Ok:true,Text:"<"};}
+    if(name=="gt"){return new StringValue{Ok:true,Text:">"};}
+    if(name=="quot"){return new StringValue{Ok:true,Text:"\""};}
+    if(name=="apos"){return new StringValue{Ok:true,Text:"'"};}
+    if(!name.StartsWith("#")){return BadString();}
+    var pos:int32=1;var radix:int64=10;
+    if(name.StartsWith("#x")){pos=2;radix=16;}
+    if(pos>=name.Len()){return BadString();}
+    var point:int64=0;
+    while(pos<name.Len()){
+        const digit="0123456789abcdefABCDEF".IndexOf(name.Substr(pos,1)) as int64;
+        var d=digit;if(d>=16){d-=6;}
+        if(d<0||d>=radix||point>(1114111-d)/radix){return BadString();}
+        point=point*radix+d;pos+=1;
+    }
+    if(!PointAllowed(point)){return BadString();}
+    return new StringValue{Ok:true,Text:Utf8.encode(point as int32).AsString()};
+}
+// Every decoded byte originates in a bounded input span or validated entity.
+fn Decode(data:bytes,start:int32,end:int32,maxTextBytes:int32)->StringValue{
+    if(start<0||end<start||end>data.Len()||end-start>maxTextBytes){return BadString();}
+    const parts:List<string> = List.New();var pos=start;var plain=start;var used:int32=0;
+    while(pos<end){
+        if(data[pos]!=38){pos+=1;continue;}
+        if(pos>plain){parts.Push(data.Slice(plain,pos).AsString());used+=pos-plain;}
+        var close=pos+1;
+        while(close<end&&close-pos<=16&&data[close]!=59){close+=1;}
+        if(close>=end||close-pos>16||data[close]!=59){return BadString();}
+        const entity=Entity(data.Slice(pos+1,close).AsString());if(!entity.Ok){return BadString();}
+        const n=entity.Text.AsBytes().Len();if(n>maxTextBytes-used){return BadString();}
+        used+=n;parts.Push(entity.Text);pos=close+1;plain=pos;
+    }
+    if(end-plain>maxTextBytes-used){return BadString();}
+    if(end>plain){parts.Push(data.Slice(plain,end).AsString());}
+    return new StringValue{Ok:true,Text:parts.Join("")};
+}
+class Parser{
+    Data:bytes;Pos:int32;Error:string;Events:List<Event>;Frames:List<Element>;Bindings:List<Binding>;
+    MaxDepth:int32;MaxAttributes:int32;MaxEvents:int32;MaxTextBytes:int32;
+    fn At(text:string)->bool{
+        const p=text.AsBytes();if(p.Len()>self.Data.Len()-self.Pos){return false;}
+        for i in 0..p.Len(){if(self.Data[self.Pos+i]!=p[i]){return false;}}return true;
+    }
+    fn Peek()->int32{if(self.Pos==self.Data.Len()){return -1;}return self.Data[self.Pos] as int32;}
+    fn Skip()->int32{const start=self.Pos;while(IsSpace(self.Peek())){self.Pos+=1;}return self.Pos-start;}
+    fn Eat(text:string)->bool{if(!self.At(text)){return false;}self.Pos+=text.AsBytes().Len();return true;}
+    fn ReadName()->string{
+        const start=self.Pos;
+        while(NamePart(self.Peek())||self.Peek()==58){self.Pos+=1;if(self.Pos-start>256){self.Error="name_limit";return "";}}
+        const raw=self.Data.Slice(start,self.Pos).AsString();if(!QName(raw).Ok){self.Error="invalid_qname";return "";}return raw;
+    }
+    fn Comment()->bool{
+        if(!self.Eat("<!--")){return false;}
+        while(self.Pos<self.Data.Len()){
+            if(self.Eat("-->")){return true;}
+            if(self.At("--")){return false;}self.Pos+=1;
+        }
+        return false;
+    }
+    fn Misc()->bool{
+        self.Skip();while(self.At("<!--")){if(!self.Comment()){return false;}self.Skip();}return true;
+    }
+    fn Emit(kind:string,uri:string,local:string,text:string,attrs:List<Attribute>)->bool{
+        if(self.Events.Len()>=self.MaxEvents){self.Error="event_limit";return false;}
+        self.Events.Push(new Event{Kind:kind,Uri:uri,Local:local,Text:text,Attributes:attrs});return true;
+    }
+    fn Resolve(prefix:string,attribute:bool)->StringValue{
+        if(attribute&&prefix==""){return new StringValue{Ok:true,Text:""};}
+        if(prefix=="xml"){return new StringValue{Ok:true,Text:XmlUri()};}
+        if(prefix=="xmlns"){return BadString();}
+        var n=self.Bindings.Len();while(n>0){n-=1;const entry=self.Bindings.Get(n);if(entry.Prefix==prefix){return new StringValue{Ok:true,Text:entry.Uri};}}
+        if(prefix==""){return new StringValue{Ok:true,Text:""};}return BadString();
+    }
+    fn RestoreBindings(start:int32){while(self.Bindings.Len()>start){self.Bindings.Pop();}}
+    fn Start()->bool{
+        if(self.Frames.Len()>=self.MaxDepth||!self.Eat("<")){return false;}
+        const raw=self.ReadName();if(self.Error!=""){return false;}
+        const rawAttrs:List<RawAttr> = List.New();const rawSeen:Map<string,bool> = Map.New();
+        var empty=false;
+        while(true){
+            const space=self.Skip();if(self.Eat("/>")){empty=true;break;}if(self.Eat(">")){break;}
+            if(space==0||rawAttrs.Len()>=self.MaxAttributes){self.Error="attribute_limit_or_separator";return false;}
+            const name=self.ReadName();if(self.Error!=""||rawSeen.Has(name)){self.Error="duplicate_or_bad_attribute";return false;}rawSeen.Set(name,true);
+            self.Skip();if(!self.Eat("=")){return false;}self.Skip();
+            const quote=self.Peek();if(quote!=34&&quote!=39){return false;}self.Pos+=1;const start=self.Pos;
+            while(self.Peek()!=quote){const b=self.Peek();if(b<0||b==60||b==9||b==10||b==13){return false;}self.Pos+=1;}
+            const value=Decode(self.Data,start,self.Pos,self.MaxTextBytes);if(!value.Ok){self.Error="invalid_attribute_text";return false;}
+            self.Pos+=1;rawAttrs.Push(new RawAttr{Name:name,Value:value.Text});
+        }
+        // Resolve declarations on the current element before any QName,
+        // regardless of lexical declaration/attribute order.
+        const marker=self.Bindings.Len();
+        for i in 0..rawAttrs.Len(){
+            const attr=rawAttrs.Get(i);const q=QName(attr.Name);var declaration=false;var prefix="";
+            if(attr.Name=="xmlns"){declaration=true;}else if(q.Prefix=="xmlns"){declaration=true;prefix=q.Local;}
+            if(declaration){
+                if(prefix=="xmlns"||attr.Value==XmlnsUri()||(prefix=="xml"&&attr.Value!=XmlUri())||
+                    (prefix!="xml"&&attr.Value==XmlUri())||(prefix!=""&&attr.Value=="")){self.Error="invalid_namespace_binding";return false;}
+                self.Bindings.Push(new Binding{Prefix:prefix,Uri:attr.Value});
+            }
+        }
+        const name=QName(raw);const resolved=self.Resolve(name.Prefix,false);if(!resolved.Ok||name.Prefix=="xmlns"){self.Error="undeclared_element_prefix";return false;}
+        const attrs:List<Attribute> = List.New();const expanded:Map<string,bool> = Map.New();
+        for i in 0..rawAttrs.Len(){
+            const attr=rawAttrs.Get(i);const q=QName(attr.Name);
+            if(attr.Name!="xmlns"&&q.Prefix!="xmlns"){
+                const ns=self.Resolve(q.Prefix,true);if(!ns.Ok){self.Error="undeclared_attribute_prefix";return false;}
+                // U+001F cannot occur in valid XML text or ASCII names.
+                const key=ns.Text+"\u{1f}"+q.Local;if(expanded.Has(key)){self.Error="duplicate_expanded_attribute";return false;}expanded.Set(key,true);
+                attrs.Push(new Attribute{Uri:ns.Text,Local:q.Local,Value:attr.Value});
+            }
+        }
+        if(!self.Emit("start",resolved.Text,name.Local,"",attrs)){return false;}
+        if(empty){
+            if(!self.Emit("end",resolved.Text,name.Local,"",List.New())){return false;}self.RestoreBindings(marker);
+        }else{self.Frames.Push(new Element{Raw:raw,Uri:resolved.Text,Local:name.Local,BindingStart:marker});}
+        return true;
+    }
+    fn End()->bool{
+        if(self.Frames.Len()==0||!self.Eat("</")){return false;}
+        const frame=self.Frames.Get(self.Frames.Len()-1);const raw=self.ReadName();self.Skip();
+        if(self.Error!=""||raw!=frame.Raw||!self.Eat(">")){self.Error="mismatched_end";return false;}
+        const marker=frame.BindingStart;const uri=frame.Uri;const local=frame.Local;
+        if(!self.Emit("end",uri,local,"",List.New())){return false;}
+        self.Frames.Pop();self.RestoreBindings(marker);return true;
+    }
+    fn Text()->bool{
+        const start=self.Pos;while(self.Peek()>=0&&self.Peek()!=60){if(self.Peek()==93&&self.Data.Len()-self.Pos>=3&&self.Data[self.Pos+1]==93&&self.Data[self.Pos+2]==62){return false;}self.Pos+=1;}
+        const text=Decode(self.Data,start,self.Pos,self.MaxTextBytes);if(!text.Ok){self.Error="invalid_text";return false;}
+        return self.Emit("text","","",text.Text,List.New());
+    }
+    fn Walk()->bool{
+        // Exact optional common UTF-8 declarations. No other processing
+        // instructions, DTD or CDATA in this safe subset.
+        if(self.At("\u{feff}")){self.Eat("\u{feff}");}
+        if(self.At("<?xml")){
+            if(!self.Eat("<?xml version=\"1.0\"?>")&&!self.Eat("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")&&!self.Eat("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")&&!self.Eat("<?xml version='1.0' encoding='utf-8'?>")&&!self.Eat("<?xml version=\"1.0\" encoding=\"utf-8\"?>")){self.Error="unsupported_declaration";return false;}
+        }
+        if(!self.Misc()||self.At("<!")||self.At("<?")||!self.Start()){return false;}
+        while(self.Frames.Len()>0){
+            if(self.Peek()<0){return false;}
+            if(self.At("<!--")){if(!self.Comment()){return false;}}
+            else if(self.At("</")){if(!self.End()){return false;}}
+            else if(self.At("<!")||self.At("<?")){self.Error="unsupported_markup";return false;}
+            else if(self.At("<")){if(!self.Start()){return false;}}
+            else{if(!self.Text()){return false;}}
+        }
+        return self.Misc()&&self.Pos==self.Data.Len();
+    }
+}
+pub fn Parse(text:string,maxInputBytes:int32,maxDepth:int32,maxAttributes:int32,maxEvents:int32,maxTextBytes:int32)->EventResult{
+    if(maxInputBytes<1||maxInputBytes>8388608||maxDepth<1||maxDepth>64||maxAttributes<1||maxAttributes>128||maxEvents<1||maxTextBytes<1||maxTextBytes>maxInputBytes||text.Len()>maxInputBytes){return Failure("invalid_limits");}
+    const raw=text.AsBytes();if(raw.Len()>maxInputBytes||!Utf8.valid(raw)){return Failure("invalid_input");}
+    if(text.Contains("\u{fffe}")||text.Contains("\u{ffff}")){return Failure("invalid_xml_point");}
+    for i in 0..raw.Len(){const b=raw[i];if(b<32&&b!=9&&b!=10&&b!=13){return Failure("invalid_xml_point");}}
+    const normalized=text.Replace("\r\n","\n").Replace("\r","\n").AsBytes();
+    const parser=new Parser{Data:normalized,Pos:0,Error:"",Events:List.New(),Frames:List.New(),Bindings:List.New(),MaxDepth:maxDepth,MaxAttributes:maxAttributes,MaxEvents:maxEvents,MaxTextBytes:maxTextBytes};
+    if(!parser.Walk()){var code=parser.Error;if(code==""){code="malformed_or_unsupported_xml";}return Failure(code);}
+    return new EventResult{Ok:true,Error:"",Events:parser.Events};
+}

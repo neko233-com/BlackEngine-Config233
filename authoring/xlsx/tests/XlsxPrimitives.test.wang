@@ -1,0 +1,20 @@
+import "../src/XlsxPrimitives.wang" as Xlsx;
+@Test
+fn CheckedCoordinates(){
+    const max=Xlsx.CellCoordinate("XFD1048576",1048576,16384);Assert(max.Ok);AssertEq(max.Row,1048576);AssertEq(max.Column,16384);
+    AssertEq(Xlsx.CellCoordinate("AA6",10,27).Column,27);
+    Assert(!Xlsx.CellCoordinate("XFE1048576",1048576,16384).Ok);
+    Assert(!Xlsx.CellCoordinate("A1048577",1048576,16384).Ok);
+    Assert(!Xlsx.CellCoordinate("A01",100,4).Ok);Assert(!Xlsx.CellCoordinate("$A1",100,4).Ok);
+    Assert(!Xlsx.CellCoordinate("a1",100,4).Ok);Assert(!Xlsx.CellCoordinate("A0",100,4).Ok);
+}
+@Test
+fn ExactRelationshipTarget(){
+    AssertEq(Xlsx.ResolvePart("xl/workbook.xml","worksheets/sheet2.xml","").Name,"xl/worksheets/sheet2.xml");
+    AssertEq(Xlsx.ResolvePart("xl/workbook.xml","/xl/worksheets/custom.xml","Internal").Name,"xl/worksheets/custom.xml");
+    AssertEq(Xlsx.ResolvePart("","xl/workbook.xml","").Name,"xl/workbook.xml");
+    AssertEq(Xlsx.RelationshipPart("xl/workbook.xml").Name,"xl/_rels/workbook.xml.rels");
+    AssertEq(Xlsx.RelationshipPart("").Name,"_rels/.rels");
+    for target in ["../secret.xml","%2e%2e/secret.xml","//host/path","http://host/path","C:/path","a//b","a/./b","a\\b","a?b","a#b"]{Assert(!Xlsx.ResolvePart("xl/workbook.xml",target,"").Ok);}
+    Assert(!Xlsx.ResolvePart("xl/workbook.xml","worksheets/sheet1.xml","External").Ok);
+}

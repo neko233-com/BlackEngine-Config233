@@ -1,0 +1,15 @@
+import "../src/Xlsx.wang" as Xlsx;
+import Config233;
+import FileSystem;
+fn main()->int32{
+    // Fixture runner only: read exact caller-prepared synthetic local workbook,
+    // not general spreadsheet browsing. No writes or network.
+    const input=FileSystem.read_byte_buf_limited("fixture.xlsx",65536);
+    if(!input.ok){Io.Println("fixture_read_failed");return 1;}
+    const limits=new Xlsx.Limits{MaxZipBytes:65536,MaxOutputBytes:65536,MaxEntries:16,MaxXmlBytes:32768,MaxEvents:4096,MaxTextBytes:4096,MaxRows:32,MaxColumns:8,MaxCells:128,MaxUtf8Bytes:8192,MaxSharedStrings:16};
+    const client=Xlsx.CompileFirstSheet(input.data,"ItemConfig","CLIENT",1,limits);
+    const server=Xlsx.CompileFirstSheet(input.data,"ItemConfig","SERVER",1,limits);
+    if(!client.Ok||!server.Ok){Io.Println("fixture_rejected");return 1;}
+    Io.Println(Config233.ExportJson(client.Table));Io.Println(Config233.ExportJson(server.Table));
+    return 0;
+}
