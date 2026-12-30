@@ -27,3 +27,21 @@ fn RejectInvalidBoundsAndDuplicates(){
     const bad=Fixture();bad.Cells.Set(26,"9223372036854775808");
     AssertEq(Config233.Error(Config233.CompileSheet(bad,"ItemConfig","CLIENT",1,35,4096)),"invalid_cell");
 }
+
+@Test
+fn SnapshotGenerationAndReferences(){
+    const db=Config233.NewDatabase("CLIENT");
+    const one=Config233.CompileSheet(Fixture(),"ItemConfig","CLIENT",1,35,4096);
+    const tables:List<Config233.CompiledTable>=List.New();tables.Push(one);
+    const refs:List<Config233.ReferenceSpec>=List.New();
+    refs.Push(new Config233.ReferenceSpec{SourceTable:"ItemConfig",SourceField:"id",TargetTable:"ItemConfig"});
+    const first=Config233.PrepareChecked(tables,refs,"CLIENT",1,4,4,2);
+    Assert(Config233.CandidateOk(first));Assert(Config233.Commit(db,first,0));AssertEq(Config233.Generation(db),1);
+    Assert(!Config233.Commit(db,first,1));
+    const limited=Config233.PrepareChecked(tables,refs,"CLIENT",2,4,4,1);
+    Assert(!Config233.CandidateOk(limited));Assert(!Config233.Commit(db,limited,1));
+    refs.Push(new Config233.ReferenceSpec{SourceTable:"ItemConfig",SourceField:"name",TargetTable:"ItemConfig"});
+    const wrong=Config233.PrepareChecked(tables,refs,"CLIENT",2,4,4,4);
+    AssertEq(Config233.CandidateError(wrong),"reference_kind_mismatch");Assert(!Config233.Commit(db,wrong,1));
+    AssertEq(Config233.Generation(db),1);Assert(Config233.ReadActive(db,"ItemConfig","9223372036854775807","name").Ok);
+}

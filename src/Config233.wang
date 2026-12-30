@@ -14,10 +14,10 @@ pub class Scalar {
     Boolean:bool;
 }
 pub class CompiledTable {
-    ok:bool;error:string;side:string;name:string;revision:int64;
-    names:List<string>;kinds:List<string>;data:List<string>;
-    ids:Map<string,int32>;fieldIndex:Map<string,int32>;
-    rows:int32;
+    private ok:bool;private error:string;private side:string;private name:string;private revision:int64;
+    private names:List<string>;private kinds:List<string>;private data:List<string>;
+    private ids:Map<string,int32>;private fieldIndex:Map<string,int32>;
+    private rows:int32;
 }
 fn EmptyTable(reason:string)->CompiledTable{
     return new CompiledTable{ok:false,error:reason,side:"",name:"",revision:-1,names:List.New(),kinds:List.New(),data:List.New(),ids:Map.New(),fieldIndex:Map.New(),rows:0};
@@ -78,7 +78,9 @@ pub fn CompileSheet(sheet:Sheet,tableName:string,side:string,revision:int64,maxC
     if(cells>maxCells||cells>2147483647||cells!=sheet.Cells.Len() as int64){return EmptyTable("cell_limit_or_shape");}
     var used:int64=0;
     for i in 0..sheet.Cells.Len(){
-        const len=sheet.Cells.Get(i).Len() as int64;
+        const text=sheet.Cells.Get(i);
+        if(text.Len() as int64>maxUtf8Bytes-used){return EmptyTable("input_limit");}
+        const len=text.AsBytes().Len() as int64;
         if(len>maxUtf8Bytes-used){return EmptyTable("input_limit");}used+=len;
     }
     if(Cell(sheet,2,0).Trim().ToUpper()!="CLIENT"||Cell(sheet,3,0).Trim().ToUpper()!="TYPE"||Cell(sheet,4,0).Trim().ToUpper()!="SERVER"){return EmptyTable("invalid_header_markers");}
@@ -147,15 +149,33 @@ pub fn ExportJson(table:CompiledTable)->string{
 // Owner-local safe-point snapshot: no thread-shared raw handles or public
 // mutable collections. Candidate has a complete table set, not per-table swaps.
 pub class Snapshot {
-    valid:bool;reason:string;generation:int64;side:string;
-    tables:List<CompiledTable>;tableIndex:Map<string,int32>;
+    private valid:bool;private reason:string;private generation:int64;private side:string;
+    private tables:List<CompiledTable>;private tableIndex:Map<string,int32>;
 }
 pub class Database {
-    active:Snapshot;
+    private active:Snapshot;
     fn Activate(candidate:Snapshot,expected:int64)->bool{
         if(!candidate.valid||expected!=self.active.generation||candidate.generation<=expected||candidate.side!=self.active.side){return false;}
+        for i in 0..candidate.tables.Len(){
+            const incoming=candidate.tables.Get(i);
+            if(self.active.tableIndex.Has(incoming.name)){
+                const old=self.active.tables.Get(self.active.tableIndex.Get(incoming.name));
+                if(incoming.revision<old.revision||!SameSchema(old,incoming)){return false;}
+                if(incoming.revision==old.revision&&!SameData(old,incoming)){return false;}
+            }
+        }
         self.active=candidate;return true;
     }
+}
+fn SameSchema(a:CompiledTable,b:CompiledTable)->bool{
+    if(a.names.Len()!=b.names.Len()){return false;}
+    for i in 0..a.names.Len(){if(a.names.Get(i)!=b.names.Get(i)||a.kinds.Get(i)!=b.kinds.Get(i)){return false;}}
+    return true;
+}
+fn SameData(a:CompiledTable,b:CompiledTable)->bool{
+    if(a.rows!=b.rows||a.data.Len()!=b.data.Len()){return false;}
+    for i in 0..a.data.Len(){if(a.data.Get(i)!=b.data.Get(i)){return false;}}
+    return true;
 }
 fn EmptySnapshot(reason:string,side:string,generation:int64)->Snapshot{
     return new Snapshot{valid:reason=="",reason:reason,generation:generation,side:side,tables:List.New(),tableIndex:Map.New()};
@@ -184,3 +204,30 @@ pub fn ReadActive(db:Database,table:string,id:string,field:string)->Scalar{
 // Typed KV values use the same direct field and ID lookup. Missing is distinct
 // from zero/false/empty; no silent cross-kind coercion or default.
 pub fn ReadKv(db:Database,table:string,id:string)->Scalar{return ReadActive(db,table,id,"value");}
+
+// Explicit required scalar reference. No implicit foreign-key guess, no
+// list/reference or nullable semantics in this first profile.
+pub class ReferenceSpec {SourceTable:string;SourceField:string;TargetTable:string;}
+pub fn PrepareChecked(tables:List<CompiledTable>,references:List<ReferenceSpec>,side:string,generation:int64,maxTables:int32,maxReferences:int32,maxReferenceChecks:int64)->Snapshot{
+    const stage=Prepare(tables,side,generation,maxTables);
+    if(!stage.valid){return stage;}
+    if(maxReferences<0||references.Len()>maxReferences||maxReferenceChecks<0){return EmptySnapshot("reference_limit",side,generation);}
+    var checks:int64=0;
+    for i in 0..references.Len(){
+        const edge=references.Get(i);
+        if(!stage.tableIndex.Has(edge.SourceTable)||!stage.tableIndex.Has(edge.TargetTable)){return EmptySnapshot("unknown_reference_table",side,generation);}
+        const from=stage.tables.Get(stage.tableIndex.Get(edge.SourceTable));
+        const to=stage.tables.Get(stage.tableIndex.Get(edge.TargetTable));
+        if(!from.fieldIndex.Has(edge.SourceField)){return EmptySnapshot("unknown_reference_field",side,generation);}
+        const field=from.fieldIndex.Get(edge.SourceField);const targetId=to.fieldIndex.Get("id");
+        if(from.kinds.Get(field)!=to.kinds.Get(targetId)){return EmptySnapshot("reference_kind_mismatch",side,generation);}
+        if(from.rows as int64>maxReferenceChecks-checks){return EmptySnapshot("reference_limit",side,generation);}checks+=from.rows as int64;
+        for row in 0..from.rows{
+            const id=from.data.Get(row*from.names.Len()+field);
+            if(!to.ids.Has(id)){return EmptySnapshot("missing_reference",side,generation);}
+        }
+    }
+    return stage;
+}
+pub fn CandidateOk(stage:Snapshot)->bool{return stage.valid;}
+pub fn CandidateError(stage:Snapshot)->string{return stage.reason;}
