@@ -1,0 +1,2 @@
+# Synthetic raw TSV fixture intentionally exercises CRLF and quoted LF.
+tests/fixtures/*.tsv -text
