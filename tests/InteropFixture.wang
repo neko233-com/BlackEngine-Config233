@@ -1,0 +1,15 @@
+import "../src/Config233.wang" as Config233;
+import FileSystem;
+fn main()->int32 {
+    const read=FileSystem.read_byte_buf_limited("tests/fixtures/ItemConfig.tsv",8192);
+    if(!read.ok){return 1;}
+    const text=read.data.AsString();
+    const client=Config233.CompileTsv(text,"ItemConfig","CLIENT",1,8192,16,8192,16,112);
+    const server=Config233.CompileTsv(text,"ItemConfig","SERVER",1,8192,16,8192,16,112);
+    if(!Config233.Ok(client)||!Config233.Ok(server)){return 2;}
+    const left=Config233.ExportJsonLimited(client,4096);
+    const right=Config233.ExportJsonLimited(server,4096);
+    if(!left.Ok||!right.Ok){return 3;}
+    Io.Println(left.Text);Io.Println(right.Text);
+    return 0;
+}

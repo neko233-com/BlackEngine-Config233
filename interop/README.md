@@ -1,0 +1,15 @@
+# Config233 cross-language consumer gate
+
+Development fixture only. Uses the existing exact CRLF/quoted-LF `tests/fixtures/ItemConfig.tsv`, selected CLIENT/SERVER JSON snapshots and a tiny Wang runner. Go's standard-library CSV independently reconstructs both projections from source TSV and uses typed int64 fields and `json.Number` to preserve the decimal lexeme. C# uses `System.Text.Json`, exact `Int64` and decimal plus raw token checks, rejects unsupported/duplicate fields. No external runtime dependency in Config233. Both consumers assert the client has no server-only material and the server retains the exact secret marker. This is one representative wire fixture, not a general Go or C# Config233 library or coverage of arbitrary spreadsheets.
+
+After the independently verified official Wang 1.0.11 release artifact and checksum is installed by the project's free hosted gate, materialize the exact locked Csv dependency without update. On a standard public runner with Go and .NET 10 SDK already available:
+
+```
+python3 interop/verify.py --wang /verified/wang --compiler-sha256 <official-artifact-binary-sha256>
+```
+
+The driver verifies exact sidecar, version/hash before and after and unchanged locks. It copies only the fixture project sources into scratch, replaces the single package entry declaration with the fixture runner (all parsed manifest data otherwise identical), and invokes the normal installed project `wang check . --ownership` and `wang run .` before reading generated outputs. It requires exact two-side JSON bytes and independently executes both consumers. The output fixture is capped at 4 KiB per side. It builds each tiny standard-library consumer once in scratch, then checks both refuse five mutated projections (secret leak, duplicate field, int64 overflow, rounded decimal, wrong array element). It does not download, update dependencies, or create release artifacts. The caller is responsible for establishing the official archive checksum and exact extracted binary identity, and for provisioning installed locked dependencies. `--reference-only` tests only the two independent consumers against checked-in expected snapshots; it never invokes Wang and **cannot qualify the compiler or Config233 source**. No local routine builds; use the approved free hosted runner. Actual Wang execution pending official Wang 1.0.11.
+
+## Reference consumer receipt (not Wang execution)
+
+On macOS ARM64, preinstalled Go 1.27.5 and .NET SDK 10.0.201, explicit `--reference-only` returned exit 0: Go 2/2, C# 2/2, malformed projection refusals 10/10. The input TSV SHA256 is `78301d44d4f2c0b2425edcfe54b08bcf7b0fd439948cdddcd0d02946402deaac`; expected client JSON `a1ac85ed4fce27f121297fc41626f917c666544b52ac43a41febfb8129e0dd4d`; server JSON `b56b6943749b8842bd00eb2f4aaf6cfbca7f132821598f5810377c9cbb28b276`. The test used checked-in expected snapshots, not a Wang-generated result, and did not invoke Wang. This receipt qualifies only the independent small reference consumer controls.
