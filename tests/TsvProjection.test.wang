@@ -1,0 +1,31 @@
+import "../src/Config233.wang" as Config233;
+fn Draft()->string{
+    // Five metadata rows; first column metadata. Quoted raw data with a
+    // tab, newline, and doubled quote; hidden server value not exported.
+    return "comment\tId\tLabel\tOnlyServer\tRate\tTags\tIds\r\nhuman\tID\tName\tSecret\tRate\tTags\tIds\r\nCLIENT\tid\tname\t\trate\ttags\tids\r\nTYPE\tlong\tstring\tstring\tfloat32\tstring[]\tint64[]\r\nSERVER\tid\tname\tsecret\trate\ttags\tids\r\n\t9223372036854775807\t\"Tea\tCup\n\"\"quoted\"\"\"\tSERVER_MARKER\t0.10000000000000000001\t\"[\"\"a,b\"\",\"\"\"\"]\"\t[-9223372036854775808,9223372036854775807]";
+}
+fn Build(text:string)->Config233.CompiledTable{return Config233.CompileTsv(text,"ItemConfig","CLIENT",1,8192,16,8192,16,112);}
+@Test
+fn RawFiveMetadataQuotedTsvAndPreciseArrays(){
+    const table=Build(Draft());Assert(Config233.Ok(table));AssertEq(Config233.Count(table),1);
+    const id="9223372036854775807";
+    AssertEq(Config233.Read(table,id,"name").Text,"Tea\tCup\n\"quoted\"");
+    AssertEq(Config233.Read(table,id,"rate").Text,"0.10000000000000000001");
+    const tags=Config233.ReadArray(table,id,"tags");Assert(tags.Ok);AssertEq(tags.Elements.Len(),2);AssertEq(tags.Elements.Get(0).Text,"a,b");AssertEq(tags.Elements.Get(1).Text,"");
+    const ints=Config233.ReadArray(table,id,"ids");Assert(ints.Ok);AssertEq(ints.Elements.Get(0).Integer,-9223372036854775808);AssertEq(ints.Elements.Get(1).Integer,9223372036854775807);
+    const json=Config233.ExportJsonLimited(table,4096);Assert(json.Ok);Assert(json.Text.Contains("0.10000000000000000001"));Assert(json.Text.Contains("[-9223372036854775808,9223372036854775807]"));Assert(!json.Text.Contains("SERVER_MARKER"));Assert(!json.Text.Contains("secret"));
+    const tsv=Config233.ExportTsv(table,4096);Assert(tsv.Ok);Assert(tsv.Text.StartsWith("id\tname\trate\ttags\tids"));Assert(!tsv.Text.Contains("SERVER_MARKER"));Assert(!tsv.Text.Contains("secret"));
+    Assert(!Config233.ExportJsonLimited(table,8).Ok);AssertEq(Config233.ExportJsonLimited(table,8).Text,"");Assert(!Config233.ExportTsv(table,8).Ok);Assert(!Config233.ExportJsonLimited(table,2147483647).Ok);
+}
+@Test
+fn RejectMalformedQuotingShapeRangesAndArrays(){
+    Assert(!Config233.Ok(Build(Draft()+"\r\n\t1"))); // ragged row
+    Assert(!Config233.Ok(Build(Draft()+"\""))); // invalid quote after bare cell
+    Assert(!Config233.Ok(Build(Draft().Replace("0.10000000000000000001","1e400"))));
+    Assert(!Config233.Ok(Build(Draft().Replace("0.10000000000000000001","1e-80")))); // float32 underflow
+    Assert(!Config233.Ok(Build(Draft().Replace("0.10000000000000000001","NaN"))));
+    Assert(!Config233.Ok(Build(Draft().Replace("[-9223372036854775808,9223372036854775807]","[9223372036854775808]"))));
+    Assert(!Config233.Ok(Build(Draft().Replace("[-9223372036854775808,9223372036854775807]","1,2"))));
+    Assert(!Config233.Ok(Build(Draft().Replace("[-9223372036854775808,9223372036854775807]","[[1]]"))));
+    Assert(!Config233.Ok(Build(Draft().Replace("CLIENT\tid\tname", "CLIENT\tid\tid"))));
+}

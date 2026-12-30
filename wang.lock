@@ -1,0 +1,8 @@
+version = 3
+
+[[packages]]
+name = "Csv"
+git = "https://github.com/neko233-com/wang-csv"
+selector = "branch"
+tag = "main"
+commit = "ca2fb947385c5aa77284bcd0f6bec5053c87b555"

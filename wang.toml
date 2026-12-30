@@ -5,3 +5,4 @@ entry = "src/Config233.wang"
 description = "Independent typed game-configuration compiler and snapshots for BlackEngine"
 
 [dependencies]
+Csv = { git = "https://github.com/neko233-com/wang-csv", branch = "main" }

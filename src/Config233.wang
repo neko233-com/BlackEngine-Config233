@@ -1,5 +1,7 @@
 // Original Config233 sheet compiler. Pure Wang, no file or network access.
 // The caller provides a rectangular decoded first worksheet, row-major.
+import Csv;
+import JsonWire;
 
 pub class Sheet {
     Width:int32;
@@ -30,13 +32,24 @@ fn Symbol(value:string)->bool{
     }
     return true;
 }
-fn Kind(value:string)->string{
+fn AtomicKind(value:string)->string{
     const t=value.Trim().ToLower();
     if(t=="int"||t=="int32"){return "int32";}
     if(t=="long"||t=="int64"){return "int64";}
     if(t=="bool"||t=="boolean"){return "bool";}
+    if(t=="float"||t=="float32"){return "float32";}
+    if(t=="double"||t=="float64"){return "float64";}
     if(t=="string"||t=="json"){return t;}
-    return ""; // Float/scientific/array extension is not silently coerced.
+    return "";
+}
+fn Kind(value:string)->string{
+    const t=value.Trim().ToLower();
+    if(t.EndsWith("[]")){
+        const base=AtomicKind(t.Substr(0,t.Len()-2));
+        if(base==""||base=="json"){return "";}
+        return base+"[]";
+    }
+    return AtomicKind(t);
 }
 fn Invalid()->Scalar{return new Scalar{Ok:false,Kind:"",Text:"",Integer:0,Boolean:false};}
 fn ReadInteger(text:string,kind:string)->Scalar{
@@ -55,8 +68,28 @@ fn ReadInteger(text:string,kind:string)->Scalar{
     if(!negative){n= -n;}
     return new Scalar{Ok:true,Kind:kind,Text:ToString(n),Integer:n,Boolean:false};
 }
-fn ParseScalar(text:string,kind:string)->Scalar{
+// Validate JSON number spelling before ToF64: this is solely a finite-width
+// range check, not the stored/exported value. Preserve raw decimal lexeme.
+fn FloatText(text:string,kind:string)->Scalar{
+    if(text.Len()<1||text.Len()>128){return Invalid();}
+    const raw=text.AsBytes();if(raw.Len()>128){return Invalid();}
+    const scan=JsonWire.scan_window(raw,0,raw.Len(),128,0,1);
+    if(!scan.ok||scan.tokens.Len()!=1){return Invalid();}
+    const token=scan.tokens.Get(0);
+    if(token.kind!="number"||token.start!=0||token.end!=raw.Len()){return Invalid();}
+    var nonzero=false;var i:int32=0;
+    while(i<raw.Len()&&raw[i]!=69&&raw[i]!=101){if(raw[i]>=49&&raw[i]<=57){nonzero=true;}i+=1;}
+    const value=text.ToF64();
+    if(value!=value||value>1.7976931348623157e308||value< -1.7976931348623157e308|| (value==0.0&&nonzero)){return Invalid();}
+    if(kind=="float32"){
+        if(value>3.4028234663852886e38||value< -3.4028234663852886e38){return Invalid();}
+        const narrow=value as float32;if(narrow==0.0&&nonzero){return Invalid();}
+    }
+    return new Scalar{Ok:true,Kind:kind,Text:text,Integer:0,Boolean:false};
+}
+fn ParseAtomic(text:string,kind:string)->Scalar{
     if(kind=="int32"||kind=="int64"){return ReadInteger(text,kind);}
+    if(kind=="float32"||kind=="float64"){return FloatText(text,kind);}
     if(kind=="bool"){
         const k=text.ToLower();
         if(k=="true"||k=="1"||k=="yes"){return new Scalar{Ok:true,Kind:kind,Text:"true",Integer:0,Boolean:true};}
@@ -65,6 +98,40 @@ fn ParseScalar(text:string,kind:string)->Scalar{
     }
     if(kind=="string"||kind=="json"){return new Scalar{Ok:true,Kind:kind,Text:text,Integer:0,Boolean:false};}
     return Invalid();
+}
+pub class ArrayValue {Ok:bool;Elements:List<Scalar>;}
+fn BadArray()->ArrayValue{return new ArrayValue{Ok:false,Elements:List.New()};}
+fn ParseArray(text:string,kind:string)->ArrayValue{
+    if(!kind.EndsWith("[]")||text.Len()>1048576){return BadArray();}
+    const base=kind.Substr(0,kind.Len()-2);const raw=text.AsBytes();
+    if(raw.Len()>1048576){return BadArray();}
+    // Explicit bounded cell profile: <=8192 values, 16385 tokens.
+    const scan=JsonWire.scan_window(raw,0,raw.Len(),1048576,1,16385);
+    if(!scan.ok||scan.tokens.Len()<2||scan.tokens.Get(0).kind!="array_start"||scan.tokens.Get(scan.tokens.Len()-1).kind!="array_end"){return BadArray();}
+    const out:List<Scalar>=List.New();var i:int32=1;
+    while(i<scan.tokens.Len()-1){
+        if(out.Len()>=8192){return BadArray();}
+        const item=scan.tokens.Get(i);var value="";
+        if(base=="string"){
+            if(item.kind!="string"){return BadArray();}
+            const decoded=JsonWire.decode_string_window(scan.data,item.start,item.end-item.start,1048576,1048576);
+            if(!decoded.ok){return BadArray();}value=decoded.data.AsString();
+        }else if(base=="bool"){
+            if(item.kind!="true"&&item.kind!="false"){return BadArray();}value=item.kind;
+        }else{
+            if(item.kind!="number"){return BadArray();}value=scan.data.Slice(item.start,item.end).AsString();
+        }
+        const parsed=ParseAtomic(value,base);if(!parsed.Ok){return BadArray();}out.Push(parsed);
+        i+=1;if(i<scan.tokens.Len()-1){if(scan.tokens.Get(i).kind!="comma"){return BadArray();}i+=1;}
+    }
+    return new ArrayValue{Ok:true,Elements:out};
+}
+fn ParseScalar(text:string,kind:string)->Scalar{
+    if(kind.EndsWith("[]")){
+        if(!ParseArray(text,kind).Ok){return Invalid();}
+        return new Scalar{Ok:true,Kind:kind,Text:text,Integer:0,Boolean:false};
+    }
+    return ParseAtomic(text,kind);
 }
 fn Cell(sheet:Sheet,row:int32,col:int32)->string{return sheet.Cells.Get(row*sheet.Width+col);}
 
@@ -119,6 +186,21 @@ pub fn CompileSheet(sheet:Sheet,tableName:string,side:string,revision:int64,maxC
     }
     out.ok=true;out.side=side;out.name=tableName;out.revision=revision;return out;
 }
+pub fn CompileTsv(text:string,tableName:string,side:string,revision:int64,maxInputBytes:int32,maxColumns:int32,maxRecordCharacters:int32,maxRecords:int32,maxCells:int64)->CompiledTable{
+    const parsed=Csv.ParseLimited(text,"\t",maxInputBytes,maxColumns,maxRecordCharacters,maxRecords);
+    if(!parsed.Ok){return EmptyTable("invalid_tsv");}
+    if(parsed.Rows.Len()<5){return EmptyTable("invalid_sheet");}
+    const width=parsed.Rows.Get(0).Len();const height=parsed.Rows.Len();
+    const count:int64=(width as int64)*(height as int64);
+    if(width<2||maxCells<1||count>maxCells||count>2147483647){return EmptyTable("cell_limit_or_shape");}
+    for r in 0..height{if(parsed.Rows.Get(r).Len()!=width){return EmptyTable("ragged_tsv");}}
+    const cells:List<string>=List.New();
+    for r in 0..height{
+        const row=parsed.Rows.Get(r);for c in 0..width{cells.Push(row.Get(c));}
+    }
+    const sheet=new Sheet{Width:width,Height:height,Cells:cells};
+    return CompileSheet(sheet,tableName,side,revision,maxCells,maxInputBytes as int64);
+}
 pub fn Ok(table:CompiledTable)->bool{return table.ok;}
 pub fn Error(table:CompiledTable)->string{return table.error;}
 pub fn Count(table:CompiledTable)->int32{return table.rows;}
@@ -128,22 +210,74 @@ pub fn Read(table:CompiledTable,id:string,field:string)->Scalar{
     const f=table.fieldIndex.Get(field);const row=table.ids.Get(id);
     return ParseScalar(table.data.Get(row*table.names.Len()+f),table.kinds.Get(f));
 }
-// Deterministic arrays preserve row order; field order is schema order.
-// A single JSON materialization, not a per-row whole-output concatenation.
-pub fn ExportJson(table:CompiledTable)->string{
-    if(!table.ok){return "";}
-    const result=Json.Array();
-    for row in 0..table.rows{
-        const object=Json.Object();
-        for i in 0..table.names.Len(){
-            const item=ParseScalar(table.data.Get(row*table.names.Len()+i),table.kinds.Get(i));
-            if(item.Kind=="int32"||item.Kind=="int64"){Json.Put(object,table.names.Get(i),Json.FromI64(item.Integer));}
-            else if(item.Kind=="bool"){Json.Put(object,table.names.Get(i),Json.FromBool(item.Boolean));}
-            else{Json.Put(object,table.names.Get(i),Json.FromString(item.Text));}
-        }
-        Json.Push(result,object);
+// Detached array values; a reader cannot mutate stored table cells.
+pub fn ReadArray(table:CompiledTable,id:string,field:string)->ArrayValue{
+    if(!table.ok||!table.ids.Has(id)||!table.fieldIndex.Has(field)){return BadArray();}
+    const f=table.fieldIndex.Get(field);const row=table.ids.Get(id);
+    return ParseArray(table.data.Get(row*table.names.Len()+f),table.kinds.Get(f));
+}
+pub class ExportResult{Ok:bool;Text:string;Error:string;}
+class OutputParts{
+    Parts:List<string>;Remaining:int32;
+    fn Add(text:string)->bool{
+        if(text.Len()>self.Remaining){return false;}
+        const n=text.AsBytes().Len();if(n>self.Remaining){return false;}
+        self.Parts.Push(text);self.Remaining-=n;return true;
     }
-    return Json.Stringify(result);
+    fn Quote(text:string)->bool{
+        // Escape scratch at most 6x caller cap; never materialize an
+        // unbounded input string or concatenate the whole output per row.
+        if(text.Len()>self.Remaining||text.AsBytes().Len()>self.Remaining){return false;}
+        return self.Add(Json.Stringify(Json.FromString(text)));
+    }
+}
+fn ExportFailure(code:string)->ExportResult{return new ExportResult{Ok:false,Text:"",Error:code};}
+// Exact raw finite number and validated array lexemes, never round-trip through
+// a generic JSON number DOM. Row/field order fixed by authoring schema.
+pub fn ExportJsonLimited(table:CompiledTable,maxOutputBytes:int32)->ExportResult{
+    if(!table.ok||maxOutputBytes<1||maxOutputBytes>1048576){return ExportFailure("invalid_export");}
+    const out=new OutputParts{Parts:List.New(),Remaining:maxOutputBytes};
+    if(!out.Add("[")){return ExportFailure("output_limit");}
+    for row in 0..table.rows{
+        if(row>0&&!out.Add(",")){return ExportFailure("output_limit");}
+        if(!out.Add("{")){return ExportFailure("output_limit");}
+        for i in 0..table.names.Len(){
+            if(i>0&&!out.Add(",")){return ExportFailure("output_limit");}
+            if(!out.Quote(table.names.Get(i))||!out.Add(":")){return ExportFailure("output_limit");}
+            const kind=table.kinds.Get(i);const text=table.data.Get(row*table.names.Len()+i);
+            if(kind=="string"||kind=="json"){if(!out.Quote(text)){return ExportFailure("output_limit");}}
+            else{if(!out.Add(text)){return ExportFailure("output_limit");}}
+        }
+        if(!out.Add("}")){return ExportFailure("output_limit");}
+    }
+    if(!out.Add("]")){return ExportFailure("output_limit");}
+    return new ExportResult{Ok:true,Text:out.Parts.Join(""),Error:""};
+}
+pub fn ExportJson(table:CompiledTable)->string{return ExportJsonLimited(table,1048576).Text;}
+// Consumer TSV: one selected header row, then selected values. Never expose
+// authoring metadata or other-side column names. Pin checked CSV writer.
+pub fn ExportTsv(table:CompiledTable,maxOutputBytes:int32)->ExportResult{
+    if(!table.ok||maxOutputBytes<1||maxOutputBytes>1048576||table.names.Len()>256||table.rows>=8192){return ExportFailure("invalid_export");}
+    // Every row contributes at least one delimiter/newline byte except the
+    // first; bound materialized row-list overhead before constructing it.
+    const separators:int64=((table.rows as int64)+1)*((table.names.Len() as int64)-1)+(table.rows as int64)*2;
+    if(separators>maxOutputBytes as int64){return ExportFailure("output_limit");}
+    const rows:List<List<string>>=List.New();const header:List<string>=List.New();
+    for i in 0..table.names.Len(){header.Push(table.names.Get(i));}rows.Push(header);
+    var rawBudget:int64=maxOutputBytes as int64-separators;
+    for i in 0..header.Len(){rawBudget-=header.Get(i).AsBytes().Len() as int64;if(rawBudget<0){return ExportFailure("output_limit");}}
+    for row in 0..table.rows{
+        const selected:List<string>=List.New();
+        for i in 0..table.names.Len(){
+            const text=table.data.Get(row*table.names.Len()+i);
+            if(text.Len() as int64>rawBudget){return ExportFailure("output_limit");}
+            rawBudget-=text.AsBytes().Len() as int64;if(rawBudget<0){return ExportFailure("output_limit");}selected.Push(text);
+        }
+        rows.Push(selected);
+    }
+    const written=Csv.StringifyChecked(rows,"\t",maxOutputBytes);
+    if(!written.Ok){return ExportFailure("output_limit");}
+    return new ExportResult{Ok:true,Text:written.Text,Error:""};
 }
 
 // Owner-local safe-point snapshot: no thread-shared raw handles or public

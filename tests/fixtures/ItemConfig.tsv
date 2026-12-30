@@ -1,0 +1,7 @@
+comment	Id	Label	OnlyServer	Rate	Tags	Ids
+human	ID	Name	Secret	Rate	Tags	Ids
+CLIENT	id	name		rate	tags	ids
+TYPE	long	string	string	float32	string[]	int64[]
+SERVER	id	name	secret	rate	tags	ids
+	9223372036854775807	"Tea	Cup
+""quoted"""	SERVER_MARKER	0.10000000000000000001	"[""a,b"",""""]"	[-9223372036854775808,9223372036854775807]
