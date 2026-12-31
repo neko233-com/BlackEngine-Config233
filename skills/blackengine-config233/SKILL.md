@@ -8,3 +8,6 @@ Optional XLSX source checkpoint lives in authoring/xlsx; read its package README
 skill for strict bounded first-sheet profile, exact Git dependency pins and latest-only
 qualification. No Archive/XML imports in runtime package. Source not yet compiled or
 independently decoded on official Wang; use tiny generated synthetic fixtures only.
+
+
+V0.2 owner-local migration: do not use legacy borrowed Prepare/Commit. CreateDatabase explicit budgets, BeginPrepare exact current/new generation and expected table count; StageSheet or StageTsv for fresh compilation, StageExisting exact active revision, SealPrepared required scalar and array references, CommitPrepared exact serial and expected generation, or AbortPrepared. No direct sharing or manual copying of table graphs. Keep pure Compile/Read/Export separate. See docs/MIGRATION-V0.2.md and actual receipts before claiming support.

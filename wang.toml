@@ -1,6 +1,6 @@
 [package]
 name = "blackengine-config233"
-version = "0.1.0"
+version = "0.2.0"
 entry = "src/Config233.wang"
 description = "Independent typed game-configuration compiler and snapshots for BlackEngine"
 

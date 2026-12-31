@@ -1,6 +1,6 @@
 import "../src/Config233.wang" as Config233;
 fn Sheet(rows:int32)->Config233.Sheet{
-    const cells:List<string>=List.New();
+    const cells:List<string> = List.New();
     const header=["comment","id","value","only-server","array","human","id","value","hidden","array","CLIENT","id","value","","levels","TYPE","int64","int64","string","int64[]","SERVER","id","value","secret","levels"];
     for i in 0..header.Len(){cells.Push(header.Get(i));}
     for i in 0..rows{cells.Push("");cells.Push(ToString(i));cells.Push(ToString(i+1000));cells.Push("SERVER_ONLY_MARKER");cells.Push("[-9223372036854775808,9223372036854775807]");}
@@ -26,9 +26,10 @@ fn PreparedScalarAndFlatArrayHotPath(){
 @Test
 fn IndexBudgetAndCollisionRefusalPreserveActive(){
     const db=Config233.NewDatabase("CLIENT");
-    const old=Config233.CompileSheet(Sheet(1),"Items","CLIENT",1,30,4096);Assert(Config233.Ok(old));
-    const tables:List<Config233.CompiledTable>=List.New();tables.Push(old);
-    Assert(Config233.Commit(db,Config233.Prepare(tables,"CLIENT",1,4),0));
+    const refs:List<Config233.ReferenceSpec> = List.New();const arrays:List<Config233.ArrayReferenceSpec> = List.New();
+    const first=db.BeginPrepare(0,1,1,3,128,64);
+    AssertEq(db.StageSheet(first,Sheet(1),"Items",1,30,4096,10,128,64,2),"");
+    AssertEq(db.SealPrepared(first,refs,arrays,0,0),"");Assert(db.CommitPrepared(first,0));
     const tiny=Config233.CompileSheetIndexed(Sheet(257),"Items","CLIENT",2,1310,32768,519,128,64,514);
     Assert(!Config233.Ok(tiny));AssertEq(Config233.Error(tiny),"index_limit");
     const arrayLimit=Config233.CompileSheetIndexed(Sheet(257),"Items","CLIENT",2,1310,32768,524,128,64,513);
@@ -38,8 +39,9 @@ fn IndexBudgetAndCollisionRefusalPreserveActive(){
     const colliding=Sheet(3);colliding.Cells.Set(31,"7");colliding.Cells.Set(36,"13");
     const rejected=Config233.CompileSheetIndexed(colliding,"Items","CLIENT",2,40,4096,14,2,64,6);
     Assert(!Config233.Ok(rejected));AssertEq(Config233.Error(rejected),"id_index_collision_or_limit");
-    const bad:List<Config233.CompiledTable>=List.New();bad.Push(rejected);
-    Assert(!Config233.Commit(db,Config233.Prepare(bad,"CLIENT",2,4),1));
+    const bad=db.BeginPrepare(1,2,1,3,128,64);
+    AssertEq(db.StageSheet(bad,colliding,"Items",2,40,4096,14,2,64,6),"id_index_collision_or_limit");
+    Assert(!db.CommitPrepared(bad,1));Assert(db.AbortPrepared(bad));
     const table=Config233.PrepareLookupKey("Items",64);const id=Config233.PrepareLookupKey("0",64);const field=Config233.PrepareLookupKey("value",64);
     AssertEq(Config233.ReadActiveIntegerOr(db,table,id,field,-1),1000);AssertEq(Config233.Generation(db),1);
 }

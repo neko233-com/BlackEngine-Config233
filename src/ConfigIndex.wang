@@ -69,6 +69,6 @@ pub fn Create(expected:int32,maxSlots:int32,maxProbes:int32,maxKeyBytes:int32)->
     const valid=expected>=0&&maxSlots>=1&&maxProbes>=1&&maxKeyBytes>=1&&need<=maxSlots as int64&&need<=2147483647;
     var slots:int32=0;var probes:int32=0;
     if(valid){slots=need as int32;probes=maxProbes;if(probes>slots){probes=slots;}}
-    const out:List<int32>=List.New();for i in 0..slots{out.Push(-1);}
+    const out:List<int32> = List.New();for i in 0..slots{out.Push(-1);}
     return new Index{Valid:valid,Frozen:false,Expected:expected,Capacity:slots,MaxProbes:probes,MaxKeyBytes:maxKeyBytes,Slots:out,Keys:List.New(),Hashes:List.New(),MaxProbeUsed:0};
 }

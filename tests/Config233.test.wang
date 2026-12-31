@@ -1,6 +1,6 @@
 import "../src/Config233.wang" as Config233;
 fn Fixture()->Config233.Sheet{
-    const data:List<string>=List.New();
+    const data:List<string> = List.New();
     const values=["comment","id","name","private","visual","human","ID","Name","Private","Visual","CLIENT","id","name","","asset","TYPE","long","string","string","string","SERVER","id","name","secret","","","9223372036854775807","Tea","SERVER_ONLY_MARKER","Icon","","-9223372036854775808","Empty","Private","None"];
     for i in 0..values.Len(){data.Push(values.Get(i));}
     return new Config233.Sheet{Width:5,Height:7,Cells:data};
@@ -31,17 +31,17 @@ fn RejectInvalidBoundsAndDuplicates(){
 @Test
 fn SnapshotGenerationAndReferences(){
     const db=Config233.NewDatabase("CLIENT");
-    const one=Config233.CompileSheet(Fixture(),"ItemConfig","CLIENT",1,35,4096);
-    const tables:List<Config233.CompiledTable>=List.New();tables.Push(one);
-    const refs:List<Config233.ReferenceSpec>=List.New();
+    const refs:List<Config233.ReferenceSpec> = List.New();
+    const arrays:List<Config233.ArrayReferenceSpec> = List.New();
     refs.Push(new Config233.ReferenceSpec{SourceTable:"ItemConfig",SourceField:"id",TargetTable:"ItemConfig"});
-    const first=Config233.PrepareChecked(tables,refs,"CLIENT",1,4,4,2);
-    Assert(Config233.CandidateOk(first));Assert(Config233.Commit(db,first,0));AssertEq(Config233.Generation(db),1);
-    Assert(!Config233.Commit(db,first,1));
-    const limited=Config233.PrepareChecked(tables,refs,"CLIENT",2,4,4,1);
-    Assert(!Config233.CandidateOk(limited));Assert(!Config233.Commit(db,limited,1));
+    const first=db.BeginPrepare(0,1,1,3,128,64);
+    AssertEq(db.StageSheet(first,Fixture(),"ItemConfig",1,35,4096,16,128,64,0),"");
+    AssertEq(db.SealPrepared(first,refs,arrays,4,2),"");Assert(db.CommitPrepared(first,0));AssertEq(Config233.Generation(db),1);
+    Assert(!db.CommitPrepared(first,1));
+    const limited=db.BeginPrepare(1,2,1,3,128,64);AssertEq(db.StageExisting(limited,"ItemConfig",1),"");
+    AssertEq(db.SealPrepared(limited,refs,arrays,4,1),"reference_limit");Assert(!db.CommitPrepared(limited,1));Assert(db.AbortPrepared(limited));
     refs.Push(new Config233.ReferenceSpec{SourceTable:"ItemConfig",SourceField:"name",TargetTable:"ItemConfig"});
-    const wrong=Config233.PrepareChecked(tables,refs,"CLIENT",2,4,4,4);
-    AssertEq(Config233.CandidateError(wrong),"reference_kind_mismatch");Assert(!Config233.Commit(db,wrong,1));
+    const wrong=db.BeginPrepare(1,2,1,3,128,64);Assert(wrong>limited);AssertEq(db.StageExisting(wrong,"ItemConfig",1),"");
+    AssertEq(db.SealPrepared(wrong,refs,arrays,4,4),"reference_kind_mismatch");Assert(!db.CommitPrepared(wrong,1));Assert(db.AbortPrepared(wrong));
     AssertEq(Config233.Generation(db),1);Assert(Config233.ReadActive(db,"ItemConfig","9223372036854775807","name").Ok);
 }
